@@ -4,3 +4,4 @@ sdkconfig.old
 managed_components/
 .vscode/
 .idea/
+.DS_Store
