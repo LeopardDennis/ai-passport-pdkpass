@@ -16,6 +16,7 @@
 #include "pdkpass_sync_policy.h"
 #include "pdkpass_theme.h"
 #include "pdkpass_tracks.h"
+#include "pdkpass_ui_core.h"
 #include "pdkpass_wifi_qr.h"
 #include "ui_pixel.h"
 #include "ui_pixel_math.h"
@@ -161,20 +162,77 @@ static lv_obj_t *make_center_label(lv_obj_t *parent, const char *text,
     return label;
 }
 
-static lv_obj_t *make_fit_body_label(lv_obj_t *parent, const char *text,
-                                     int x, int y, int width, uint32_t color)
+// 首页高频切站复用控件组：仅在首次进入常规首页时构建，UP/DOWN 切换分站或时钟刷新时原地更新属性，
+// 避免在 64 KB 固定 LVGL 内存池中反复销毁/重建缩放标签与进度条色块。
+typedef struct {
+    bool ready;
+    lv_obj_t *round;
+    lv_obj_t *country;
+    lv_obj_t *circuit;
+    lv_obj_t *date;
+    lv_obj_t *race_card;
+    lv_obj_t *race_time;
+    lv_obj_t *page;
+    lv_obj_t *progress[6];
+} home_view_t;
+
+// 赛道详情页复用控件组：同一分站翻阅各分节时保留顶部赛道矢量轮廓与里程/圈数卡片，
+// 仅原地刷新底部 3 行分节卡片，显著缩小 SPI 单缓冲刷新脏区。
+typedef struct {
+    bool ready;
+    unsigned year;
+    size_t race_index;
+    uint16_t circuit_length_m;
+    uint8_t laps;
+    lv_obj_t *rows[PDKPASS_DETAIL_ROWS];
+    lv_obj_t *names[PDKPASS_DETAIL_ROWS];
+    lv_obj_t *infos[PDKPASS_DETAIL_ROWS];
+    lv_obj_t *empty_label;
+} detail_view_t;
+
+typedef enum {
+    RESULTS_VIEW_NONE = 0,
+    RESULTS_VIEW_NOTICE,
+    RESULTS_VIEW_PODIUM,
+} results_view_mode_t;
+
+// 分节成绩页复用控件组：在同一分站各分节（FP1..RACE）间切换时，若同为提示态或同为领奖台态，
+// 直接原地刷新卡片颜色和文本缩放，无需清空重建整个内容面板。
+typedef struct {
+    results_view_mode_t mode;
+    lv_obj_t *notices[3];
+    lv_obj_t *cards[PDKPASS_PODIUM_SIZE];
+    lv_obj_t *positions[PDKPASS_PODIUM_SIZE];
+    lv_obj_t *codes[PDKPASS_PODIUM_SIZE];
+    lv_obj_t *names[PDKPASS_PODIUM_SIZE];
+    lv_obj_t *teams[PDKPASS_PODIUM_SIZE];
+} results_view_t;
+
+static home_view_t s_home_view;
+static detail_view_t s_detail_view;
+static results_view_t s_results_view;
+
+static void update_fit_body_label(lv_obj_t *label, const char *text,
+                                  int width, uint32_t color)
 {
     lv_point_t size;
     lv_text_get_size(&size, text, &pdkpass_body_font, 0, 0,
                      LV_COORD_MAX, LV_TEXT_FLAG_NONE);
     int source_width = size.x + 2;
-    lv_obj_t *label = make_label(parent, text, x, y, source_width,
+    lv_label_set_text(label, text);
+    lv_obj_set_width(label, source_width);
+    lv_obj_set_style_text_color(label, lv_color_hex(color), 0);
+    lv_obj_set_style_transform_pivot_x(label, 0, 0);
+    lv_obj_set_style_transform_scale_x(label,
+        source_width > width ? width * 256 / source_width : 256, 0);
+}
+
+static lv_obj_t *make_fit_body_label(lv_obj_t *parent, const char *text,
+                                     int x, int y, int width, uint32_t color)
+{
+    lv_obj_t *label = make_label(parent, "", x, y, width,
                                  &pdkpass_body_font, color);
-    if (source_width > width) {
-        lv_obj_set_style_transform_pivot_x(label, 0, 0);
-        lv_obj_set_style_transform_scale_x(label,
-                                           width * 256 / source_width, 0);
-    }
+    update_fit_body_label(label, text, width, color);
     return label;
 }
 
@@ -191,8 +249,8 @@ static lv_obj_t *make_zoom_label(lv_obj_t *parent, const char *text,
     return label;
 }
 
-static lv_obj_t *make_medium_label(lv_obj_t *parent, const char *text,
-                                   int x, int y, int width, uint32_t color)
+static void update_medium_label(lv_obj_t *label, const char *text,
+                                int x, int y, int width, uint32_t color)
 {
     x += 3;
     width -= 6;
@@ -202,16 +260,25 @@ static lv_obj_t *make_medium_label(lv_obj_t *parent, const char *text,
     const int scale = size.x > 0 && size.x * 282 > width * 256
                           ? width * 256 / size.x : 282;
     int logical_width = width * 256 / scale + 6;
-    lv_obj_t *label = make_center_label(parent, text,
-        x + (width - logical_width) / 2, y + 8, logical_width,
-        &lv_font_unscii_8, color);
+    lv_label_set_text(label, text);
+    lv_obj_set_pos(label, x + (width - logical_width) / 2 + 3, y + 6);
+    lv_obj_set_width(label, logical_width - 6);
+    lv_obj_set_style_text_color(label, lv_color_hex(color), 0);
     lv_obj_set_style_transform_pivot_x(label, logical_width / 2, 0);
     lv_obj_set_style_transform_scale_x(label, scale, 0);
+}
+
+static lv_obj_t *make_medium_label(lv_obj_t *parent, const char *text,
+                                   int x, int y, int width, uint32_t color)
+{
+    lv_obj_t *label = make_center_label(parent, "", 0, y + 8, 12,
+                                        &lv_font_unscii_8, color);
+    update_medium_label(label, text, x, y, width, color);
     return label;
 }
 
-static lv_obj_t *make_fit_zoom_label(lv_obj_t *parent, const char *text,
-                                     int x, int y, int width, uint32_t color)
+static void update_fit_zoom_label(lv_obj_t *label, const char *text,
+                                  int x, int y, int width, uint32_t color)
 {
     const int margin = 8;
     const int available_width = width - margin;
@@ -219,14 +286,21 @@ static lv_obj_t *make_fit_zoom_label(lv_obj_t *parent, const char *text,
     lv_text_get_size(&text_size, text, &lv_font_unscii_16, 0, 0,
                      LV_COORD_MAX, LV_TEXT_FLAG_NONE);
     int scale = ui_pixel_fit_scale(text_size.x, available_width, 512);
+    lv_label_set_text(label, text);
+    lv_obj_set_style_text_color(label, lv_color_hex(color), 0);
+    lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
     if (scale >= 512) {
-        return make_zoom_label(parent, text, x, y, width, color);
+        int logical_width = width / 2;
+        lv_obj_set_pos(label, x + (width - logical_width) / 2 + 3, y + 8);
+        lv_obj_set_width(label, logical_width - 6);
+        lv_obj_set_style_transform_pivot_x(label, logical_width / 2, 0);
+        lv_obj_set_style_transform_pivot_y(label, 8, 0);
+        lv_obj_set_style_transform_scale(label, 512, 0);
+        return;
     }
     int logical_width = available_width * 256 / scale;
-    lv_obj_t *label = make_label(parent, text,
-        x + (width - logical_width) / 2, y + 8, logical_width,
-        &lv_font_unscii_16, color);
-    lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_pos(label, x + (width - logical_width) / 2, y + 8);
+    lv_obj_set_width(label, logical_width);
     lv_obj_set_style_transform_pivot_x(label, logical_width / 2, 0);
     lv_obj_set_style_transform_pivot_y(label, 8, 0);
     lv_obj_set_style_transform_scale_x(label, scale, 0);
@@ -234,73 +308,35 @@ static lv_obj_t *make_fit_zoom_label(lv_obj_t *parent, const char *text,
     // switching to the body font here makes UNITED STATES abruptly smaller.
     lv_obj_set_style_transform_scale_y(label,
         scale < 384 ? 384 : scale, 0);
+}
+
+static lv_obj_t *make_fit_zoom_label(lv_obj_t *parent, const char *text,
+                                     int x, int y, int width, uint32_t color)
+{
+    lv_obj_t *label = make_label(parent, "", x, y + 8, width / 2,
+                                 &lv_font_unscii_16, color);
+    update_fit_zoom_label(label, text, x, y, width, color);
     return label;
 }
 
 static uint32_t contrast_color(uint32_t color)
 {
-    unsigned r = (color >> 16) & 0xff;
-    unsigned g = (color >> 8) & 0xff;
-    unsigned b = color & 0xff;
-    return r * 299 + g * 587 + b * 114 > 150000 ? UI_INK : 0xFFFFFF;
-}
-
-// sRGB channel luminance scaled to 0..65535. Several bright circuit accents
-// need dark lettering, despite their average RGB value looking mid-range.
-static const uint16_t s_srgb_linear[256] = {
-        0,    20,    40,    60,    80,    99,   119,   139,   159,   179,   199,   219,   241,   264,   288,   313,
-      340,   367,   396,   427,   458,   491,   526,   562,   599,   637,   677,   718,   761,   805,   851,   898,
-      947,   997,  1048,  1101,  1156,  1212,  1270,  1330,  1391,  1453,  1517,  1583,  1651,  1720,  1790,  1863,
-     1937,  2013,  2090,  2170,  2250,  2333,  2418,  2504,  2592,  2681,  2773,  2866,  2961,  3058,  3157,  3258,
-     3360,  3464,  3570,  3678,  3788,  3900,  4014,  4129,  4247,  4366,  4488,  4611,  4736,  4864,  4993,  5124,
-     5257,  5392,  5530,  5669,  5810,  5953,  6099,  6246,  6395,  6547,  6700,  6856,  7014,  7174,  7335,  7500,
-     7666,  7834,  8004,  8177,  8352,  8528,  8708,  8889,  9072,  9258,  9445,  9635,  9828, 10022, 10219, 10417,
-    10619, 10822, 11028, 11235, 11446, 11658, 11873, 12090, 12309, 12530, 12754, 12980, 13209, 13440, 13673, 13909,
-    14146, 14387, 14629, 14874, 15122, 15371, 15623, 15878, 16135, 16394, 16656, 16920, 17187, 17456, 17727, 18001,
-    18277, 18556, 18837, 19121, 19407, 19696, 19987, 20281, 20577, 20876, 21177, 21481, 21787, 22096, 22407, 22721,
-    23038, 23357, 23678, 24002, 24329, 24658, 24990, 25325, 25662, 26001, 26344, 26688, 27036, 27386, 27739, 28094,
-    28452, 28813, 29176, 29542, 29911, 30282, 30656, 31033, 31412, 31794, 32179, 32567, 32957, 33350, 33745, 34143,
-    34544, 34948, 35355, 35764, 36176, 36591, 37008, 37429, 37852, 38278, 38706, 39138, 39572, 40009, 40449, 40891,
-    41337, 41785, 42236, 42690, 43147, 43606, 44069, 44534, 45002, 45473, 45947, 46423, 46903, 47385, 47871, 48359,
-    48850, 49344, 49841, 50341, 50844, 51349, 51858, 52369, 52884, 53401, 53921, 54445, 54971, 55500, 56032, 56567,
-    57105, 57646, 58190, 58737, 59287, 59840, 60396, 60955, 61517, 62082, 62650, 63221, 63795, 64372, 64952, 65535,
-};
-
-static uint32_t color_luminance(uint32_t color)
-{
-    uint32_t r = s_srgb_linear[(color >> 16) & 0xffU];
-    uint32_t g = s_srgb_linear[(color >> 8) & 0xffU];
-    uint32_t b = s_srgb_linear[color & 0xffU];
-    return (r * 2126U + g * 7152U + b * 722U + 5000U) / 10000U;
+    return pdkpass_ui_contrast_color(color);
 }
 
 static bool has_text_contrast(uint32_t background, uint32_t foreground)
 {
-    uint32_t a = color_luminance(background);
-    uint32_t b = color_luminance(foreground);
-    uint32_t lighter = a > b ? a : b;
-    uint32_t darker = a > b ? b : a;
-    // (lighter + 0.05) / (darker + 0.05) >= 4.5
-    return 2U * (lighter + 3277U) >= 9U * (darker + 3277U);
+    return pdkpass_ui_has_text_contrast(background, foreground);
 }
 
 static uint32_t readable_text_color(uint32_t background)
 {
-    if (has_text_contrast(background, UI_PAPER)) return UI_PAPER;
-    if (has_text_contrast(background, UI_INK)) return UI_INK;
-    return color_luminance(background) < 11750U ? 0xFFFFFF : 0x000000;
+    return pdkpass_ui_readable_text_color(background);
 }
 
 static uint32_t color_mix(uint32_t color, uint32_t other, unsigned other_weight)
 {
-    unsigned keep = 100U - other_weight;
-    unsigned r = (((color >> 16) & 0xffU) * keep +
-                  ((other >> 16) & 0xffU) * other_weight + 50U) / 100U;
-    unsigned g = (((color >> 8) & 0xffU) * keep +
-                  ((other >> 8) & 0xffU) * other_weight + 50U) / 100U;
-    unsigned b = ((color & 0xffU) * keep +
-                  (other & 0xffU) * other_weight + 50U) / 100U;
-    return (r << 16) | (g << 8) | b;
+    return pdkpass_ui_color_mix(color, other, other_weight);
 }
 
 // Scale from the glyph center so all reminder text stays aligned on the
@@ -329,21 +365,8 @@ static lv_obj_t *reminder_label(lv_obj_t *parent, const char *text,
 static uint32_t result_driver_accent(const pdkpass_podium_driver_t *result,
                                      uint32_t fallback)
 {
-    if (!result) return fallback;
-    if (result->has_accent) return result->accent;
-    for (size_t i = 0; i < s_season.driver_count; i++) {
-        const pdkpass_driver_t *driver = &s_season.drivers[i];
-        if (strncmp(driver->code, result->code, sizeof(driver->code)) == 0) {
-            return driver->accent;
-        }
-    }
-    for (size_t i = 0; i < s_season.driver_count; i++) {
-        const pdkpass_driver_t *driver = &s_season.drivers[i];
-        if (result->team[0] != '\0' && strcmp(driver->team, result->team) == 0) {
-            return driver->accent;
-        }
-    }
-    return fallback;
+    return pdkpass_ui_result_driver_accent(result, s_season.drivers,
+                                           s_season.driver_count, fallback);
 }
 
 static uint32_t result_team_text_color(const char *team, uint32_t background,
@@ -357,16 +380,8 @@ static uint32_t result_team_text_color(const char *team, uint32_t background,
 static void podium_display_name(const pdkpass_podium_driver_t *result,
                                 char *out, size_t capacity)
 {
-    const char *surname = result->name[0] ? result->name : result->code;
-    for (size_t i = 0; i < s_season.driver_count; i++) {
-        const pdkpass_driver_t *known = &s_season.drivers[i];
-        if (strncmp(result->code, known->code, sizeof(result->code)) == 0 &&
-            known->first_name[0] && strcmp(surname, known->name) == 0) {
-            snprintf(out, capacity, "%s %s", known->first_name, surname);
-            return;
-        }
-    }
-    snprintf(out, capacity, "%s", surname);
+    pdkpass_ui_podium_display_name(result, s_season.drivers,
+                                   s_season.driver_count, out, capacity);
 }
 
 static void set_gradient(lv_obj_t *obj, uint32_t top, uint32_t bottom)
@@ -384,6 +399,9 @@ static void content_reset(uint32_t top, uint32_t bottom)
     memset(s_list_rows, 0, sizeof(s_list_rows));
     s_list_footer = NULL;
     memset(s_network_cards, 0, sizeof(s_network_cards));
+    memset(&s_home_view, 0, sizeof(s_home_view));
+    memset(&s_detail_view, 0, sizeof(s_detail_view));
+    memset(&s_results_view, 0, sizeof(s_results_view));
     lv_obj_clean(s_content);
     set_gradient(s_content, top, bottom);
 }
@@ -400,32 +418,17 @@ static pdkpass_theme_t theme_for_race(const pdkpass_race_t *race)
 
 static const char *circuit_display_name(const char *circuit)
 {
-    return strcmp(circuit, "SPA-FRANCORCHAMPS") == 0 ? "SPA" : circuit;
+    return pdkpass_ui_circuit_display_name(circuit);
 }
 
 static const char *detail_session_short_label(pdkpass_session_kind_t session)
 {
-    switch (session) {
-    case PDKPASS_SESSION_FP1:
-        return "FP1";
-    case PDKPASS_SESSION_SPRINT_QUALIFYING:
-        return "SPR Q";
-    case PDKPASS_SESSION_SPRINT:
-        return "SPR";
-    case PDKPASS_SESSION_QUALIFYING:
-        return "QUALI";
-    case PDKPASS_SESSION_RACE:
-        return "RACE";
-    default:
-        return pdkpass_session_label(session);
-    }
+    return pdkpass_ui_session_short_label(session);
 }
 
 static pdkpass_session_kind_t detail_middle_session(const pdkpass_race_t *race)
 {
-    return race && strncmp(race->session_two_cn, "SPR Q", 5U) == 0
-               ? PDKPASS_SESSION_SPRINT_QUALIFYING
-               : PDKPASS_SESSION_QUALIFYING;
+    return pdkpass_ui_detail_middle_session(race);
 }
 
 static void detail_session_line(pdkpass_session_kind_t session,
@@ -666,7 +669,8 @@ static void update_home_status(void)
     set_status(text, background);
 }
 
-static void make_progress(size_t current, size_t total)
+static void update_progress(lv_obj_t *segments_out[6], size_t current, size_t total,
+                            bool create)
 {
     // Fixed across circuit themes: red through orange to pale yellow.
     static const uint32_t colors[] = {
@@ -680,7 +684,11 @@ static void make_progress(size_t current, size_t total)
     int x = 13;
     for (int i = 0; i < segments; i++) {
         uint32_t color = i < filled ? colors[i] : UI_PAPER;
-        make_card(s_content, x, 168, width, 9, color, 2);
+        if (create) {
+            segments_out[i] = make_card(s_content, x, 168, width, 9, color, 2);
+        } else {
+            lv_obj_set_style_bg_color(segments_out[i], lv_color_hex(color), 0);
+        }
         x += width + gap;
     }
 }
@@ -689,27 +697,7 @@ static void make_progress(size_t current, size_t total)
 // missing practice/sprint times; complete discovered schedules take precedence.
 static int64_t home_calendar_start(const char *line)
 {
-    char month[4], extra;
-    unsigned day, hour, minute;
-    const char *date = strchr(line, ' ');
-    while (date) {
-        while (*date == ' ') date++;
-        if (*date >= '0' && *date <= '9') break;
-        date = strchr(date, ' ');
-    }
-    if (!date || sscanf(date, "%u %3s %u:%u %c", &day, month,
-                       &hour, &minute, &extra) != 4 || day < 1 || day > 31 ||
-        hour > 23 || minute > 59) return 0;
-    static const char *months[] = {"JAN", "FEB", "MAR", "APR", "MAY", "JUN",
-        "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"};
-    unsigned m = 0;
-    while (m < 12 && strcmp(month, months[m]) != 0) m++;
-    if (m == 12) return 0;
-    char iso[40];
-    snprintf(iso, sizeof(iso), "%04u-%02u-%02uT%02u:%02u:00+08:00",
-             s_season.year, m + 1, day, hour, minute);
-    int64_t start = 0;
-    return pdkpass_parse_iso8601_utc(iso, &start) ? start : 0;
+    return pdkpass_ui_calendar_session_start(s_season.year, line);
 }
 
 static bool read_round_sessions(size_t race_index, pdkpass_detail_session_t *sessions,
@@ -823,21 +811,15 @@ static void render_home(void)
     set_title(title);
     update_home_status();
     ui_pixel_screen_set_theme(s_screen, theme.top, theme.bottom);
-    content_reset(theme.top, theme.bottom);
 
     char round[8];
     snprintf(round, sizeof(round), "R%u", race->round);
-    make_zoom_label(s_content, round, 0, 3, INNER_W, 0xFFFFFF);
-    make_fit_zoom_label(s_content, race->country, 0, 35, INNER_W, UI_PAPER);
     const char *circuit_name = circuit_display_name(race->circuit);
     lv_point_t circuit_size;
     lv_text_get_size(&circuit_size, circuit_name, &lv_font_unscii_16,
                      0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-    const lv_font_t *circuit_font = circuit_size.x > INNER_W - 6
-                                        ? &lv_font_unscii_8
-                                        : &lv_font_unscii_16;
-    make_center_label(s_content, circuit_name, 0, 73, INNER_W,
-                      circuit_font, 0xFFFFFF);
+    bool small_circuit = circuit_size.x > INNER_W - 6;
+
     char weekend[20];
     pdkpass_format_home_weekend(race->weekend, weekend, sizeof(weekend));
     lv_point_t weekend_size;
@@ -845,17 +827,7 @@ static void render_home(void)
                      LV_COORD_MAX, LV_TEXT_FLAG_NONE);
     const int date_width = INNER_W - 6;
     int logical_width = weekend_size.x > date_width ? weekend_size.x : date_width;
-    lv_obj_t *date_label = make_label(s_content, weekend,
-        (INNER_W - logical_width) / 2, 94, logical_width,
-        &lv_font_unscii_16, UI_PAPER);
-    lv_obj_set_style_text_align(date_label, LV_TEXT_ALIGN_CENTER, 0);
-    // Fit complete cross-month dates without clipping or reducing glyph height.
-    lv_obj_set_style_transform_pivot_x(date_label, logical_width / 2, 0);
-    lv_obj_set_style_transform_scale_x(date_label,
-        ui_pixel_fit_scale(logical_width, date_width, 256), 0);
 
-    lv_obj_t *race_card = make_card(s_content, 8, 113, 194, 27,
-                                    race->accent, 3);
     char race_time[22];
     int64_t next_start = home_next_session(race_time, sizeof(race_time));
     snprintf(s_home_session_text, sizeof(s_home_session_text), "%s", race_time);
@@ -868,15 +840,50 @@ static void render_home(void)
         lv_timer_set_period(s_clock_timer, delay > UINT32_MAX ? UINT32_MAX : (uint32_t)delay);
         lv_timer_reset(s_clock_timer);
     }
-    make_medium_label(race_card, race_time, 0, -2, 188,
-                      contrast_color(race->accent));
     char page[20];
     snprintf(page, sizeof(page), "%u / %u",
              (unsigned)(s_state.selected_race + 1U),
              (unsigned)s_season.race_count);
-    make_center_label(s_content, page, 0, 146, INNER_W,
-                      &lv_font_unscii_16, UI_PAPER);
-    make_progress(s_state.selected_race, s_season.race_count);
+
+    if (!s_home_view.ready) {
+        content_reset(theme.top, theme.bottom);
+        s_home_view.round = make_zoom_label(s_content, round, 0, 3, INNER_W, 0xFFFFFF);
+        s_home_view.country = make_fit_zoom_label(s_content, race->country, 0, 35, INNER_W, UI_PAPER);
+        s_home_view.circuit = make_center_label(s_content, circuit_name, 0, 73, INNER_W,
+                                                small_circuit ? &lv_font_unscii_8 : &lv_font_unscii_16,
+                                                0xFFFFFF);
+        s_home_view.date = make_label(s_content, weekend,
+            (INNER_W - logical_width) / 2, 94, logical_width,
+            &lv_font_unscii_16, UI_PAPER);
+        lv_obj_set_style_text_align(s_home_view.date, LV_TEXT_ALIGN_CENTER, 0);
+        s_home_view.race_card = make_card(s_content, 8, 113, 194, 27, race->accent, 3);
+        s_home_view.race_time = make_medium_label(s_home_view.race_card, race_time, 0, -2, 188,
+                                                  contrast_color(race->accent));
+        s_home_view.page = make_center_label(s_content, page, 0, 146, INNER_W,
+                                             &lv_font_unscii_16, UI_PAPER);
+        update_progress(s_home_view.progress, s_state.selected_race, s_season.race_count, true);
+        s_home_view.ready = true;
+    } else {
+        set_gradient(s_content, theme.top, theme.bottom);
+        lv_label_set_text(s_home_view.round, round);
+        update_fit_zoom_label(s_home_view.country, race->country, 0, 35, INNER_W, UI_PAPER);
+        lv_label_set_text(s_home_view.circuit, circuit_name);
+        lv_obj_set_style_text_font(s_home_view.circuit,
+            small_circuit ? &pdkpass_body_font : &lv_font_unscii_16, 0);
+        lv_obj_set_y(s_home_view.circuit, small_circuit ? 71 : 73);
+        lv_label_set_text(s_home_view.date, weekend);
+        lv_obj_set_pos(s_home_view.date, (INNER_W - logical_width) / 2, 94);
+        lv_obj_set_width(s_home_view.date, logical_width);
+        lv_obj_set_style_bg_color(s_home_view.race_card, lv_color_hex(race->accent), 0);
+        update_medium_label(s_home_view.race_time, race_time, 0, -2, 188,
+                            contrast_color(race->accent));
+        lv_label_set_text(s_home_view.page, page);
+        update_progress(s_home_view.progress, s_state.selected_race, s_season.race_count, false);
+    }
+    // Fit complete cross-month dates without clipping or reducing glyph height.
+    lv_obj_set_style_transform_pivot_x(s_home_view.date, logical_width / 2, 0);
+    lv_obj_set_style_transform_scale_x(s_home_view.date,
+        ui_pixel_fit_scale(logical_width, date_width, 256), 0);
     set_hint("UP/DN:RACE OK:VIEW");
 }
 
@@ -1161,62 +1168,98 @@ static void render_detail(void)
     if (!refresh_detail_sessions()) return;
     const pdkpass_race_t *race = &s_season.races[s_state.selected_race];
     pdkpass_theme_t theme = theme_for_race(race);
-    ui_pixel_screen_set_round_title(s_screen,
-                                    circuit_display_name(race->circuit),
-                                    race->round);
-    char status[32];
-    pdkpass_race_gp_title(s_season.year, race, status, sizeof(status));
-    set_status(status, race->accent);
-    show_status_flags();
-    ui_pixel_screen_set_theme(s_screen, theme.top, theme.bottom);
-    content_reset(theme.top, theme.bottom);
 
-    lv_obj_t *track = make_card(s_content, 1, 1, 208, 69, theme.top, 3);
-    set_gradient(track, theme.top, theme.bottom);
-    add_track_outline(track, race->circuit);
+    bool same_track = s_list_page == PDKPASS_PAGE_RACE_DETAIL &&
+                      s_detail_view.ready &&
+                      s_detail_view.year == s_season.year &&
+                      s_detail_view.race_index == s_state.selected_race &&
+                      s_detail_view.circuit_length_m == race->circuit_length_m &&
+                      s_detail_view.laps == race->laps;
+    if (!same_track) {
+        ui_pixel_screen_set_round_title(s_screen,
+                                        circuit_display_name(race->circuit),
+                                        race->round);
+        char status[32];
+        pdkpass_race_gp_title(s_season.year, race, status, sizeof(status));
+        set_status(status, race->accent);
+        show_status_flags();
+        ui_pixel_screen_set_theme(s_screen, theme.top, theme.bottom);
+        content_reset(theme.top, theme.bottom);
 
-    char distance[18];
-    char laps[16];
-    if (race->circuit_length_m > 0U) {
-        snprintf(distance, sizeof(distance), "%u.%03u KM",
-                 race->circuit_length_m / 1000,
-                 race->circuit_length_m % 1000);
-    } else {
-        snprintf(distance, sizeof(distance), "-- KM");
-    }
-    if (race->laps > 0U) snprintf(laps, sizeof(laps), "%u LAPS", race->laps);
-    else snprintf(laps, sizeof(laps), "-- LAPS");
-    lv_obj_t *distance_card = make_card(s_content, 1, 74, 101, 30,
+        lv_obj_t *track = make_card(s_content, 1, 1, 208, 69, theme.top, 3);
+        set_gradient(track, theme.top, theme.bottom);
+        add_track_outline(track, race->circuit);
+
+        char distance[18];
+        char laps[16];
+        if (race->circuit_length_m > 0U) {
+            snprintf(distance, sizeof(distance), "%u.%03u KM",
+                     race->circuit_length_m / 1000,
+                     race->circuit_length_m % 1000);
+        } else {
+            snprintf(distance, sizeof(distance), "-- KM");
+        }
+        if (race->laps > 0U) snprintf(laps, sizeof(laps), "%u LAPS", race->laps);
+        else snprintf(laps, sizeof(laps), "-- LAPS");
+        lv_obj_t *distance_card = make_card(s_content, 1, 74, 101, 30,
+                                            theme.bottom, 3);
+        lv_obj_t *laps_card = make_card(s_content, 108, 74, 101, 30,
                                         theme.bottom, 3);
-    lv_obj_t *laps_card = make_card(s_content, 108, 74, 101, 30,
-                                    theme.bottom, 3);
-    make_medium_label(distance_card, distance, 0, 0, 95, 0xFFFFFF);
-    make_medium_label(laps_card, laps, 0, 0, 95, 0xFFFFFF);
+        make_medium_label(distance_card, distance, 0, 0, 95, 0xFFFFFF);
+        make_medium_label(laps_card, laps, 0, 0, 95, 0xFFFFFF);
+
+        for (size_t slot = 0; slot < PDKPASS_DETAIL_ROWS; slot++) {
+            lv_obj_t *row = make_card(s_content, 1, 109 + (int)slot * 22,
+                                      208, 21, UI_PAPER, 2);
+            lv_obj_t *name = make_label(row, "", 8, 4, 50, &lv_font_unscii_8, UI_INK);
+            lv_obj_set_style_text_align(name, LV_TEXT_ALIGN_LEFT, 0);
+            // The formatter reserves five name characters and one separator.
+            // Center dates and shorter states within the same information column.
+            lv_obj_t *info = make_label(row, "", 68, 4, 130, &lv_font_unscii_8, UI_INK);
+            lv_obj_set_style_text_align(info, LV_TEXT_ALIGN_CENTER, 0);
+            s_detail_view.rows[slot] = row;
+            s_detail_view.names[slot] = name;
+            s_detail_view.infos[slot] = info;
+        }
+        s_detail_view.empty_label = make_center_label(s_content, "", 1, 132, 208,
+                                                      &lv_font_unscii_8,
+                                                      contrast_color(theme.bottom));
+        s_detail_view.ready = true;
+        s_detail_view.year = s_season.year;
+        s_detail_view.race_index = s_state.selected_race;
+        s_detail_view.circuit_length_m = race->circuit_length_m;
+        s_detail_view.laps = race->laps;
+        s_list_page = PDKPASS_PAGE_RACE_DETAIL;
+    }
 
     size_t selected = pdkpass_state_detail_index(&s_state);
     size_t page = selected < s_state.detail_count ? selected / PDKPASS_DETAIL_ROWS : 0;
     size_t start = page * PDKPASS_DETAIL_ROWS;
-    for (size_t i = start; i < s_state.detail_count && i < start + PDKPASS_DETAIL_ROWS; i++) {
-        pdkpass_session_kind_t session = s_state.detail_sessions[i];
-        char line[PDKPASS_SESSION_LINE_LEN];
-        detail_session_line(session, line, sizeof(line));
-        uint32_t bg = i == selected ? UI_YELLOW : UI_PAPER;
-        lv_obj_t *row = make_card(s_content, 1, 109 + (int)(i - start) * 22,
-                                  208, 21, bg, 2);
-        lv_obj_t *name = make_label(row, detail_session_short_label(session),
-                                    8, 4, 50, &lv_font_unscii_8, UI_INK);
-        lv_obj_set_style_text_align(name, LV_TEXT_ALIGN_LEFT, 0);
-        // The formatter reserves five name characters and one separator.
-        // Center dates and shorter states within the same information column.
-        lv_obj_t *info = make_label(row, line + 6, 68, 4, 130,
-                                    &lv_font_unscii_8, UI_INK);
-        lv_obj_set_style_text_align(info, LV_TEXT_ALIGN_CENTER, 0);
+    for (size_t slot = 0; slot < PDKPASS_DETAIL_ROWS; slot++) {
+        size_t i = start + slot;
+        if (i < s_state.detail_count) {
+            pdkpass_session_kind_t session = s_state.detail_sessions[i];
+            char line[PDKPASS_SESSION_LINE_LEN];
+            detail_session_line(session, line, sizeof(line));
+            uint32_t bg = i == selected ? UI_YELLOW : UI_PAPER;
+            lv_obj_remove_flag(s_detail_view.rows[slot], LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_style_bg_color(s_detail_view.rows[slot], lv_color_hex(bg), 0);
+            lv_label_set_text(s_detail_view.names[slot], detail_session_short_label(session));
+            lv_label_set_text(s_detail_view.infos[slot], line + 6);
+        } else {
+            // 隐藏多余槽位时同步清空文本，避免按文本扫描控件树命中旧分页残留内容。
+            lv_label_set_text(s_detail_view.names[slot], "");
+            lv_label_set_text(s_detail_view.infos[slot], "");
+            lv_obj_add_flag(s_detail_view.rows[slot], LV_OBJ_FLAG_HIDDEN);
+        }
     }
     if (!s_state.detail_count) {
-        make_center_label(s_content, "NO SESSIONS", 1, 132, 208,
-                          &lv_font_unscii_8, contrast_color(theme.bottom));
+        lv_label_set_text(s_detail_view.empty_label, "NO SESSIONS");
+        lv_obj_remove_flag(s_detail_view.empty_label, LV_OBJ_FLAG_HIDDEN);
         set_hint("HOLD:BACK");
     } else {
+        lv_label_set_text(s_detail_view.empty_label, "");
+        lv_obj_add_flag(s_detail_view.empty_label, LV_OBJ_FLAG_HIDDEN);
         set_hint("UP/DN OK:VIEW HOLD:BACK");
     }
 }
@@ -1243,8 +1286,8 @@ static void render_results(void)
     uint32_t notice_ink = has_text_contrast(theme.top, UI_YELLOW) &&
                           has_text_contrast(theme.bottom, UI_YELLOW) ? UI_YELLOW : ink;
     ui_pixel_screen_set_theme(s_screen, theme.top, theme.bottom);
-    content_reset(theme.top, theme.bottom);
     if (!session) {
+        content_reset(theme.top, theme.bottom);
         set_status("SESSIONS", race->accent);
         make_medium_label(s_content, "NO SESSIONS", 0, 42, INNER_W, notice_ink);
         make_medium_label(s_content, "CHECK SCHEDULE", 0, 95, INNER_W, ink);
@@ -1281,34 +1324,58 @@ static void render_results(void)
             // Persisted session metadata omits end times until rediscovery.
             detail = "CHECKING SESSION TIME";
         }
-        lv_obj_t *notices[] = {
-            make_medium_label(s_content, state, 0, 0, INNER_W, notice_ink),
-            make_medium_label(s_content, detail, 0, 0, INNER_W, ink),
-            make_center_label(s_content, note, 0, 0, INNER_W, &lv_font_unscii_8, ink),
-        };
-        // Center the three lines as a group, accounting for the helpers' different Y offsets.
         const int row_step = 44;
         const int first_y = (INNER_H - pdkpass_body_font.line_height) / 2 - row_step;
-        for (size_t i = 0; i < 3; i++)
-            lv_obj_set_y(notices[i], first_y + (int)i * row_step);
+        if (s_results_view.mode != RESULTS_VIEW_NOTICE) {
+            content_reset(theme.top, theme.bottom);
+            s_results_view.notices[0] = make_medium_label(s_content, state, 0, 0, INNER_W, notice_ink);
+            s_results_view.notices[1] = make_medium_label(s_content, detail, 0, 0, INNER_W, ink);
+            s_results_view.notices[2] = make_center_label(s_content, note, 0, 0, INNER_W, &lv_font_unscii_8, ink);
+            for (size_t i = 0; i < 3; i++)
+                lv_obj_set_y(s_results_view.notices[i], first_y + (int)i * row_step);
+            s_results_view.mode = RESULTS_VIEW_NOTICE;
+        } else {
+            set_gradient(s_content, theme.top, theme.bottom);
+            update_medium_label(s_results_view.notices[0], state, 0, 0, INNER_W, notice_ink);
+            update_medium_label(s_results_view.notices[1], detail, 0, 0, INNER_W, ink);
+            lv_label_set_text(s_results_view.notices[2], note);
+            lv_obj_set_style_text_color(s_results_view.notices[2], lv_color_hex(ink), 0);
+            for (size_t i = 0; i < 3; i++)
+                lv_obj_set_y(s_results_view.notices[i], first_y + (int)i * row_step);
+        }
     } else {
+        if (s_results_view.mode != RESULTS_VIEW_PODIUM) {
+            content_reset(theme.top, theme.bottom);
+            for (size_t i = 0; i < PDKPASS_PODIUM_SIZE; i++) {
+                lv_obj_t *row = make_card(s_content, 2, 7 + (int)i * 55,
+                                          206, 49, UI_PAPER, 3);
+                s_results_view.cards[i] = row;
+                s_results_view.positions[i] = make_label(row, "", 7, 5, 32, &lv_font_unscii_16, UI_INK);
+                s_results_view.codes[i] = make_label(row, "", 7, 27, 32, &lv_font_unscii_8, UI_INK);
+                s_results_view.names[i] = make_fit_body_label(row, "", 45, 5, 153, UI_INK);
+                s_results_view.teams[i] = make_fit_body_label(row, "", 45, 27, 153, UI_INK);
+            }
+            s_results_view.mode = RESULTS_VIEW_PODIUM;
+        } else {
+            set_gradient(s_content, theme.top, theme.bottom);
+        }
         for (size_t i = 0; i < PDKPASS_PODIUM_SIZE; i++) {
             const pdkpass_podium_driver_t *driver = &result.podium[i];
             uint32_t background = result_driver_accent(driver, race->accent);
-            uint32_t ink = contrast_color(background);
+            uint32_t row_ink = contrast_color(background);
             uint32_t team_ink = result_team_text_color(driver->team,
-                                                       background, ink);
-            lv_obj_t *row = make_card(s_content, 2, 7 + (int)i * 55,
-                                      206, 49, background, 3);
+                                                       background, row_ink);
             char position[4];
             char display_name[32];
             snprintf(position, sizeof(position), "P%u", driver->position);
             podium_display_name(driver, display_name, sizeof(display_name));
-            make_label(row, position, 7, 5, 32, &lv_font_unscii_16, ink);
-            make_label(row, driver->code, 7, 27, 32,
-                       &lv_font_unscii_8, ink);
-            make_fit_body_label(row, display_name, 45, 5, 153, ink);
-            make_fit_body_label(row, driver->team, 45, 27, 153, team_ink);
+            lv_obj_set_style_bg_color(s_results_view.cards[i], lv_color_hex(background), 0);
+            lv_label_set_text(s_results_view.positions[i], position);
+            lv_obj_set_style_text_color(s_results_view.positions[i], lv_color_hex(row_ink), 0);
+            lv_label_set_text(s_results_view.codes[i], driver->code);
+            lv_obj_set_style_text_color(s_results_view.codes[i], lv_color_hex(row_ink), 0);
+            update_fit_body_label(s_results_view.names[i], display_name, 153, row_ink);
+            update_fit_body_label(s_results_view.teams[i], driver->team, 153, team_ink);
         }
     }
     set_hint("UP/DN OK:SYNC HOLD:BACK");

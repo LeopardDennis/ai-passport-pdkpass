@@ -20,7 +20,9 @@ static int64_t s_retry_at_us;
 static int64_t s_jolpica_retry_at_us;
 // Shared across transactions/services and radio reconnects. OpenF1's free
 // limit is 30/minute; 2.1-second spacing leaves headroom below that limit.
-// Jolpica permits 500/hour; 7.3-second spacing also meets its burst limit.
+// Jolpica permits 4/second burst and 500/hour sustained; a 10-token bucket
+// (350 ms minimum burst spacing, 7.5 s token refill) completes full standings
+// refreshes rapidly while bounding any rolling hour to <= 490 requests.
 static int64_t s_request_at_us[3];
 // One TLS connection, owned by the shared transaction, never retained while idle.
 static esp_http_client_handle_t s_client;
@@ -237,13 +239,44 @@ static esp_err_t http_event(esp_http_client_event_t *event)
 
 static bool wait_for_request(unsigned origin, int64_t retry_at, int64_t request_deadline_us)
 {
+    // OpenF1 (origin 1): 免费限额 30 次/分钟，保持 2.1 秒最小请求间隔。
+    // Jolpica (origin 2): 限制突发 4 次/秒、持续 500 次/小时；采用 10 令牌桶
+    // （突发最小间隔 350 ms，每 7.5 s 补充 1 个令牌），既可将整套车手+车队积分刷新
+    // 的限速等待从 ~70 秒缩短至 ~3 秒，又严格保证任意滚动 1 小时窗口 <= 490 次请求。
+    enum {
+        JOLPICA_BURST_CAPACITY = 10U,
+    };
+    const int64_t openf1_interval_us = 2100000LL;
+    const int64_t jolpica_burst_us = 350000LL;
+    const int64_t jolpica_refill_us = 7500000LL;
+    static unsigned jolpica_tokens = JOLPICA_BURST_CAPACITY;
+    static int64_t jolpica_refill_at_us = 0;
+
     int64_t now = esp_timer_get_time();
+    if (origin == 2U) {
+        if (s_request_at_us[2] == 0) {
+            jolpica_tokens = JOLPICA_BURST_CAPACITY;
+            jolpica_refill_at_us = 0;
+        } else {
+            while (jolpica_tokens < JOLPICA_BURST_CAPACITY &&
+                   jolpica_refill_at_us > 0 && now >= jolpica_refill_at_us) {
+                jolpica_tokens++;
+                jolpica_refill_at_us += jolpica_refill_us;
+            }
+            if (jolpica_tokens == JOLPICA_BURST_CAPACITY) {
+                jolpica_refill_at_us = 0;
+            }
+        }
+    }
     // Automatic refreshes defer server cooldown to their scheduler. Manual
     // refreshes may wait, within their original deadline, instead of failing
     // immediately when another worker just encountered a rate limit.
     if (!s_deadline_us && now < retry_at) return false;
     int64_t ready = retry_at;
     if (origin && s_request_at_us[origin] > ready) ready = s_request_at_us[origin];
+    if (origin == 2U && jolpica_tokens == 0U && jolpica_refill_at_us > ready) {
+        ready = jolpica_refill_at_us;
+    }
     int64_t deadline = s_deadline_us;
     if (request_deadline_us > 0 && (deadline == 0 || request_deadline_us < deadline))
         deadline = request_deadline_us;
@@ -257,7 +290,20 @@ static bool wait_for_request(unsigned origin, int64_t retry_at, int64_t request_
         now = esp_timer_get_time();
         if (pdkpass_http_expired() || (deadline > 0 && now >= deadline)) return false;
     }
-    if (origin) s_request_at_us[origin] = now + (origin == 1 ? 2100000LL : 7300000LL);
+    if (origin == 1U) {
+        s_request_at_us[1] = now + openf1_interval_us;
+    } else if (origin == 2U) {
+        while (jolpica_tokens < JOLPICA_BURST_CAPACITY &&
+               jolpica_refill_at_us > 0 && now >= jolpica_refill_at_us) {
+            jolpica_tokens++;
+            jolpica_refill_at_us += jolpica_refill_us;
+        }
+        if (jolpica_tokens == JOLPICA_BURST_CAPACITY) {
+            jolpica_refill_at_us = now + jolpica_refill_us;
+        }
+        if (jolpica_tokens > 0U) jolpica_tokens--;
+        s_request_at_us[2] = now + jolpica_burst_us;
+    }
     return true;
 }
 

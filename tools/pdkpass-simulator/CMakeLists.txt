@@ -32,6 +32,7 @@ set(PDKPASS_UI_SOURCES
     "${PDKPASS_REPO}/main/ui_pixel.c"
     "${PDKPASS_REPO}/main/ui_pixel_math.c"
     "${PDKPASS_REPO}/main/pdkpass_ui.c"
+    "${PDKPASS_REPO}/main/pdkpass_ui_core.c"
     "${PDKPASS_REPO}/main/pdkpass_wifi_qr.c"
     "${PDKPASS_REPO}/main/pdkpass_model.c"
     "${PDKPASS_REPO}/main/pdkpass_results_core.c"

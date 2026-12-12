@@ -729,6 +729,15 @@ int main(void)
         simulator_send_button(BSP_BTN_OK,BSP_BTN_LONG);
         assert(!s_defer_ok && !find_label(lv_screen_active(), "BEEP: ON"));
         check_memory();
+        // 验证首页高频 UP/DOWN 原地复用控件：从当前分站连续翻到另一站再切页重回，像素帧缓冲完全一致。
+        uint16_t fresh_home[SIMULATOR_WIDTH * SIMULATOR_HEIGHT];
+        memcpy(fresh_home, s_framebuffer, sizeof(fresh_home));
+        simulator_send_button(BSP_BTN_DOWN, BSP_BTN_CLICK);
+        simulator_send_button(BSP_BTN_DOWN, BSP_BTN_CLICK);
+        simulator_send_button(BSP_BTN_UP, BSP_BTN_CLICK);
+        simulator_send_button(BSP_BTN_UP, BSP_BTN_CLICK);
+        check_memory();
+        assert(memcmp(fresh_home, s_framebuffer, sizeof(fresh_home)) == 0);
         lv_mem_monitor_t memory;
         lv_mem_monitor(&memory);
         printf("UI memory PASS: configured=%u usable=%zu peak=%zu largest=%zu\n",

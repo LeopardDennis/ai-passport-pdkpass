@@ -29,7 +29,7 @@ static bool jolpica_uint(const cJSON *object, const char *key,
 static cJSON *jolpica_get(const char *url)
 {
     char *body = NULL;
-    // Four drivers normally occupy about 2 KB. Bound both HTTP and JSON memory.
+    // 单页最多 5 名车手（约 2.6 KB）或 8 支车队（约 2.0 KB），严格限制在 4 KB HTTP/JSON 预算内。
     if (pdkpass_http_get(url, 4096, &body) != ESP_OK) return NULL;
     cJSON *root = cJSON_ParseWithOpts(body, NULL, true);
     if (!root) pdkpass_http_report_data_failure(
@@ -128,39 +128,62 @@ static unsigned standings_date_order(const char *date)
 static bool jolpica_standings_date(unsigned year, unsigned round, int64_t now_utc,
                                      const char *previous_date, char as_of[12])
 {
-    char url[160];
-    // Resolve the source date from Jolpica itself: OpenF1 availability and
-    // calendar round numbering must not gate or misdate championship points.
-    vTaskDelay(pdMS_TO_TICKS(300));
-    snprintf(url, sizeof(url), "https://api.jolpi.ca/ergast/f1/%u/%u/",
-             year, round);
-    cJSON *root = jolpica_get(url);
-    const cJSON *mr = cJSON_GetObjectItemCaseSensitive(root, "MRData");
-    const cJSON *table = cJSON_GetObjectItemCaseSensitive(mr, "RaceTable");
-    const cJSON *races = cJSON_GetObjectItemCaseSensitive(table, "Races");
-    const cJSON *race = cJSON_GetArrayItem(races, 0);
-    unsigned response_year, race_round;
-    const char *date = json_string(race, "date");
-    const char *time = json_string(race, "time");
-    char stamp[40];
+    // 短期内存缓存（TTL 300 秒）：同一次后台同步紧接着拉取车手与车队两张积分表时，
+    // 同一 (year, round) 直接复用刚刚校验通过的分站时间戳，省去一次重复的 HTTPS GET。
+    // 超出 300 秒窗口或时钟回退时强制重新请求，避免长期滞留过期赛程日期。
+    const int64_t round_date_ttl_seconds = 300LL;
+    static unsigned cached_year;
+    static unsigned cached_round;
+    static int64_t cached_race_utc;
+    static int64_t cached_at_utc;
+
     int64_t race_utc = 0;
-    bool valid = cJSON_IsArray(races) && cJSON_GetArraySize(races) == 1 &&
-        jolpica_uint(race, "season", 2100, &response_year) && response_year == year &&
-        jolpica_uint(race, "round", PDKPASS_MAX_RACES, &race_round) && race_round == round &&
-        date && strlen(date) == 10U && (!time || strlen(time) == 9U);
-    if (valid) {
-        snprintf(stamp, sizeof(stamp), "%sT%s", date, time ? time : "00:00:00Z");
-        valid = pdkpass_parse_iso8601_utc(stamp, &race_utc) &&
-                strtoul(date, NULL, 10) == year &&
-                race_utc <= now_utc + 3LL * 86400LL;
-        // Published standings can already include a Sprint before Sunday's
-        // race. The round's scheduled date is a label, not a completion gate.
+    bool hit = year != 0U && round != 0U &&
+               cached_year == year && cached_round == round &&
+               now_utc >= cached_at_utc &&
+               now_utc - cached_at_utc <= round_date_ttl_seconds;
+    if (hit) {
+        race_utc = cached_race_utc;
+    } else {
+        char url[160];
+        // Resolve the source date from Jolpica itself: OpenF1 availability and
+        // calendar round numbering must not gate or misdate championship points.
+        snprintf(url, sizeof(url), "https://api.jolpi.ca/ergast/f1/%u/%u/",
+                 year, round);
+        cJSON *root = jolpica_get(url);
+        const cJSON *mr = cJSON_GetObjectItemCaseSensitive(root, "MRData");
+        const cJSON *table = cJSON_GetObjectItemCaseSensitive(mr, "RaceTable");
+        const cJSON *races = cJSON_GetObjectItemCaseSensitive(table, "Races");
+        const cJSON *race = cJSON_GetArrayItem(races, 0);
+        unsigned response_year, race_round;
+        const char *date = json_string(race, "date");
+        const char *time = json_string(race, "time");
+        char stamp[40];
+        bool valid = cJSON_IsArray(races) && cJSON_GetArraySize(races) == 1 &&
+            jolpica_uint(race, "season", 2100, &response_year) && response_year == year &&
+            jolpica_uint(race, "round", PDKPASS_MAX_RACES, &race_round) && race_round == round &&
+            date && strlen(date) == 10U && (!time || strlen(time) == 9U);
+        if (valid) {
+            snprintf(stamp, sizeof(stamp), "%sT%s", date, time ? time : "00:00:00Z");
+            valid = pdkpass_parse_iso8601_utc(stamp, &race_utc) &&
+                    strtoul(date, NULL, 10) == year &&
+                    race_utc <= now_utc + 3LL * 86400LL;
+            // Published standings can already include a Sprint before Sunday's
+            // race. The round's scheduled date is a label, not a completion gate.
+        }
+        cJSON_Delete(root);
+        if (!valid) return false;
     }
-    cJSON_Delete(root);
-    if (!valid) return false;
+    if (race_utc > now_utc + 3LL * 86400LL) return false;
     pdkpass_format_beijing_date(race_utc, as_of, 12);
     if (standings_date_order(as_of) < standings_date_order(previous_date))
         return false;
+    if (!hit) {
+        cached_year = year;
+        cached_round = round;
+        cached_race_utc = race_utc;
+        cached_at_utc = now_utc;
+    }
     return true;
 }
 
@@ -169,21 +192,24 @@ static bool fetch_driver_standings(int64_t now_utc, unsigned year,
                                      pdkpass_driver_t drivers[PDKPASS_MAX_DRIVERS],
                                      uint8_t *driver_count, char as_of[12])
 {
+    // 每页 5 名车手（约 2.6 KB <= 4 KB 上限），22 名车手共 5 页，较原 limit=4 少发 1 次请求；
+    // 节流统一由 pdkpass_http.c 令牌桶控制，不再叠加额外固定 vTaskDelay。
+    enum { DRIVER_PAGE_LIMIT = 5U };
     char url[160];
-    pdkpass_driver_t parsed[PDKPASS_MAX_DRIVERS] = {0};
+    pdkpass_driver_t *parsed = calloc(PDKPASS_MAX_DRIVERS, sizeof(*parsed));
+    if (!parsed) return false;
     unsigned total = 0, round = 0, count = 0;
     do {
         if (count) {
             // Pin subsequent pages to the first response's round, preventing
             // a newly published round from shifting the pagination midway.
             snprintf(url, sizeof(url),
-                "https://api.jolpi.ca/ergast/f1/%u/%u/driverstandings/?limit=4&offset=%u",
-                year, round, count);
-            vTaskDelay(pdMS_TO_TICKS(300));
+                "https://api.jolpi.ca/ergast/f1/%u/%u/driverstandings/?limit=%u&offset=%u",
+                year, round, DRIVER_PAGE_LIMIT, count);
         } else {
             snprintf(url, sizeof(url),
-                "https://api.jolpi.ca/ergast/f1/%u/driverstandings/?limit=4&offset=0",
-                year);
+                "https://api.jolpi.ca/ergast/f1/%u/driverstandings/?limit=%u&offset=0",
+                year, DRIVER_PAGE_LIMIT);
         }
         cJSON *root = jolpica_get(url);
         const cJSON *mr = cJSON_GetObjectItemCaseSensitive(root, "MRData");
@@ -195,29 +221,36 @@ static bool fetch_driver_standings(int64_t now_utc, unsigned year,
         bool valid = cJSON_IsArray(lists) && cJSON_GetArraySize(lists) == 1 &&
             jolpica_uint(mr, "total", PDKPASS_MAX_DRIVERS, &page_total) && page_total &&
             jolpica_uint(mr, "offset", PDKPASS_MAX_DRIVERS, &offset) && offset == count &&
-            jolpica_uint(mr, "limit", 4, &limit) && limit == 4 &&
+            jolpica_uint(mr, "limit", DRIVER_PAGE_LIMIT, &limit) && limit == DRIVER_PAGE_LIMIT &&
             jolpica_uint(list, "season", 2100, &response_year) && response_year == year &&
             jolpica_uint(list, "round", PDKPASS_MAX_RACES, &page_round) && page_round &&
             cJSON_IsArray(rows);
         if (valid && count == 0) { total = page_total; round = page_round; }
         unsigned expected = total - count;
-        if (expected > 4U) expected = 4U;
+        if (expected > DRIVER_PAGE_LIMIT) expected = DRIVER_PAGE_LIMIT;
         valid = valid && page_total == total && page_round == round &&
                 (unsigned)cJSON_GetArraySize(rows) == expected;
         for (unsigned i = 0; valid && i < expected; i++)
             valid = jolpica_driver(cJSON_GetArrayItem(rows, (int)i), parsed, count + i);
         cJSON_Delete(root);
-        if (!valid) return false;
+        if (!valid) {
+            free(parsed);
+            return false;
+        }
         count += expected;
     } while (count < total);
 
     char source_date[12] = {0};
     if (!jolpica_standings_date(year, round, now_utc,
-                                previous_date, source_date)) return false;
+                                previous_date, source_date)) {
+        free(parsed);
+        return false;
+    }
     *driver_count = (uint8_t)total;
     memset(drivers, 0, PDKPASS_MAX_DRIVERS * sizeof(*drivers));
     memcpy(drivers, parsed, total * sizeof(parsed[0]));
     memcpy(as_of, source_date, sizeof(source_date));
+    free(parsed);
     return true;
 }
 
@@ -251,6 +284,9 @@ static bool jolpica_team_item(const cJSON *item, pdkpass_team_t *teams, size_t c
 
 static bool fetch_team_standings(int64_t now_utc, pdkpass_team_snapshot_t *candidate)
 {
+    // 车队条目 JSON 紧凑（单条约 210 B），每页取 8 支（约 2.0 KB <= 4 KB 上限），
+    // 11 支车队仅需 2 次请求（较原 limit=4 少 1 次请求）。
+    enum { TEAM_PAGE_LIMIT = 8U };
     char url[160];
     pdkpass_team_t parsed[PDKPASS_MAX_TEAMS] = {0};
     unsigned total = 0, round = 0, count = 0;
@@ -259,13 +295,12 @@ static bool fetch_team_standings(int64_t now_utc, pdkpass_team_snapshot_t *candi
             // Pin subsequent pages to the first response's round, preventing
             // a newly published round from shifting the pagination midway.
             snprintf(url, sizeof(url),
-                "https://api.jolpi.ca/ergast/f1/%u/%u/constructorstandings/?limit=4&offset=%u",
-                candidate->year, round, count);
-            vTaskDelay(pdMS_TO_TICKS(300));
+                "https://api.jolpi.ca/ergast/f1/%u/%u/constructorstandings/?limit=%u&offset=%u",
+                candidate->year, round, TEAM_PAGE_LIMIT, count);
         } else {
             snprintf(url, sizeof(url),
-                "https://api.jolpi.ca/ergast/f1/%u/constructorstandings/?limit=4&offset=0",
-                candidate->year);
+                "https://api.jolpi.ca/ergast/f1/%u/constructorstandings/?limit=%u&offset=0",
+                candidate->year, TEAM_PAGE_LIMIT);
         }
         cJSON *root = jolpica_get(url);
         const cJSON *mr = cJSON_GetObjectItemCaseSensitive(root, "MRData");
@@ -277,13 +312,13 @@ static bool fetch_team_standings(int64_t now_utc, pdkpass_team_snapshot_t *candi
         bool valid = cJSON_IsArray(lists) && cJSON_GetArraySize(lists) == 1 &&
             jolpica_uint(mr, "total", PDKPASS_MAX_TEAMS, &page_total) && page_total &&
             jolpica_uint(mr, "offset", PDKPASS_MAX_TEAMS, &offset) && offset == count &&
-            jolpica_uint(mr, "limit", 4, &limit) && limit == 4 &&
+            jolpica_uint(mr, "limit", TEAM_PAGE_LIMIT, &limit) && limit == TEAM_PAGE_LIMIT &&
             jolpica_uint(list, "season", 2100, &year) && year == candidate->year &&
             jolpica_uint(list, "round", PDKPASS_MAX_RACES, &page_round) && page_round &&
             cJSON_IsArray(rows);
         if (valid && count == 0) { total = page_total; round = page_round; }
         unsigned expected = total - count;
-        if (expected > 4U) expected = 4U;
+        if (expected > TEAM_PAGE_LIMIT) expected = TEAM_PAGE_LIMIT;
         valid = valid && page_total == total && page_round == round &&
                 (unsigned)cJSON_GetArraySize(rows) == expected;
         for (unsigned i = 0; valid && i < expected; i++)
@@ -334,9 +369,14 @@ static void load_team_cache(void)
 static esp_err_t save_team_cache(const pdkpass_team_snapshot_t *snapshot)
 {
     pdkpass_http_release();
-    team_cache_t stored = {.magic = TEAM_CACHE_MAGIC, .version = 1,
-                           .snapshot = *snapshot};
-    esp_err_t err = pdkpass_cache_write_blob(NVS_NAMESPACE, "teams", &stored, sizeof(stored));
+    // 堆上短时分配 ~1 KB 落盘镜像而非压入同步任务栈，为共享同步 Worker 预留充足栈余量。
+    team_cache_t *stored = calloc(1, sizeof(*stored));
+    if (!stored) return ESP_ERR_NO_MEM;
+    stored->magic = TEAM_CACHE_MAGIC;
+    stored->version = 1;
+    stored->snapshot = *snapshot;
+    esp_err_t err = pdkpass_cache_write_blob(NVS_NAMESPACE, "teams", stored, sizeof(*stored));
+    free(stored);
     return err;
 }
 

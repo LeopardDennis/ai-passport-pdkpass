@@ -194,6 +194,7 @@ int main(void) {
 #define portEXIT_CRITICAL(x) ((void)(x))
 #define NVS_READONLY 0
 #define NVS_READWRITE 1
+#define ESP_ERR_NO_MEM 0x101
 typedef int nvs_handle_t;
 static int s_guard;
 static int64_t s_last_success[PDKPASS_SYNC_STATUS_COUNT],disk[PDKPASS_SYNC_STATUS_COUNT],staged[PDKPASS_SYNC_STATUS_COUNT];
@@ -386,6 +387,7 @@ int main(void) {
 #define NVS_READONLY 0
 #define NVS_READWRITE 1
 #define ESP_ERR_NO_MEM 0x101
+#define ESP_ERR_NO_MEM 0x101
 #define ESP_ERR_TIMEOUT 0x107
 typedef int nvs_handle_t;
 static const char *TAG="test",*NVS_NAMESPACE="test",*NVS_KEY="season";
@@ -398,7 +400,7 @@ static bool s_cache_dirty,s_has_cached_data,s_online=true,s_force_pending=true;
 static size_t s_force_race;
 static pdkpass_manual_status_t s_force_status={.state=PDKPASS_MANUAL_RUNNING,
  .generation=1,.session=PDKPASS_SESSION_FP1,.deadline_us=120000000};
-static int s_events=1;
+static bool s_worker_started=true, s_manual_connect_requested;
 static results_store_t staging,persisted;
 static unsigned commits,sets,discoveries,fetches,cues,plans,try_calls,ends;
 static unsigned forced_failure_stage;
@@ -464,21 +466,7 @@ esp_err_t pdkpass_network_request(pdkpass_network_command_t command) {(void)comm
 static size_t select_race(int64_t now) {(void)now;assert(false);return SIZE_MAX;}
 static void process_race(size_t race,int64_t now) {(void)race;(void)now;assert(false);}
 static void vTaskDelay(unsigned ticks) {(void)ticks;}
-static jmp_buf done;
-static unsigned waits;
-static void xEventGroupWaitBits(int e,int bits,int clear,int all,unsigned delay) {
- (void)e;(void)bits;(void)clear;(void)all;
- switch(waits++) {
- case 0:assert(delay==RESULTS_IDLE_DELAY_MS);break; // user starts manual refresh
- case 1:assert(delay==60000);now_us=30001000;s_online=false;wall_utc-=86400;break;
- case 2:assert(delay==30000);now_us=60001000;break; // still offline; second commit fails
- case 3:assert(delay==60000);now_us=120001000;available=false;break;
- case 4:assert(delay==1000);now_us=121001000;available=true;wall_utc+=7*86400;break;
- default:
-  assert(delay>60000&&delay==(unsigned)(network_due_ms-now_us/1000));
-  assert(!s_cache_dirty&&!s_cache_retry_at_us&&!held);longjmp(done,1);
- }
-}
+#define portTICK_PERIOD_MS 1
 """
         for signature in ['static void reset_race_cache(', 'static bool persisted_matches(',
                           'static int stored_schedule_matches(', 'static int stored_index(', 'static void load_cache(',
@@ -489,7 +477,7 @@ static void xEventGroupWaitBits(int e,int bits,int clear,int all,unsigned delay)
                           'static int64_t manual_deadline(', 'static bool persisted_race_changed(',
                           'static void process_manual_race(', 'static int64_t retry_interval_seconds(',
                           'static bool cache_complete(', 'static TickType_t next_scheduled_wait(',
-                          'static void results_task(']:
+                          'static uint32_t ticks_to_wait_ms(', 'static uint32_t results_step(']:
             code += function(source, signature)
         code += r"""
 int main(void) {
@@ -504,7 +492,17 @@ int main(void) {
    sample->end_utc=wall_utc-4000;strcpy(sample->podium_codes[0],"OLD");
   }
  }
- if(setjmp(done)==0)results_task(NULL);
+ assert(results_step()==60000);
+ now_us=30001000;s_online=false;wall_utc-=86400;
+ assert(results_step()==30000);
+ now_us=60001000;
+ assert(results_step()==60000);
+ now_us=120001000;available=false;
+ assert(results_step()==1000);
+ now_us=121001000;available=true;wall_utc+=7*86400;
+ uint32_t final_delay=results_step();
+ assert(final_delay>60000&&final_delay==(uint32_t)(network_due_ms-now_us/1000));
+ assert(!s_cache_dirty&&!s_cache_retry_at_us&&!held);
  assert(commits==3&&sets==3&&try_calls==3&&ends==3&&plans==1);
  assert(fetches==1&&discoveries==1&&cues==0&&s_has_cached_data);
  assert(s_force_status.state==PDKPASS_MANUAL_FAILED); // first attempt reported its actual save failure
@@ -547,16 +545,10 @@ static int64_t esp_timer_get_time(void) {return 0;}
 #define RESULTS_LOAD_RETRY_MS 5000U
 #define RESULTS_BACKFILL_DELAY_MS 5000U
 #define SEASON_MIN_REPEAT_SECONDS 300
-static jmp_buf done;
-static int s_events=1;
-static bool pending=true,online=true,acquire,disconnect_on_acquire,s_cache_dirty;
-static unsigned waits,begins,ends,finishes;
+static bool pending=true,online=true,acquire,disconnect_on_acquire,s_cache_dirty,s_manual_connect_requested;
+static unsigned begins,ends,finishes;
 static int64_t s_last_attempt_utc;
 static pdkpass_manual_state_t terminal;
-static void xEventGroupWaitBits(int e,int b,int clear,int all,unsigned wait) {
- (void)e;(void)b;(void)clear;(void)all;(void)wait;
- if(waits++)longjmp(done,1);
-}
 static bool online_snapshot(void) {return online;}
 static bool network_ready(void) {return online;}
 static bool manual_race_pending(void) {return pending;}
@@ -595,13 +587,14 @@ void pdkpass_sync_plan(pdkpass_sync_service_t svc,uint32_t ms) {(void)svc;(void)
 void pdkpass_sync_mark_success(pdkpass_sync_status_t svc,int64_t utc) {(void)svc;(void)utc;assert(false);}
 esp_err_t pdkpass_network_request(pdkpass_network_command_t command) {(void)command;assert(false);return ESP_OK;}
 """
-            code += function(source, f'static void {service}_task(')
+            code += function(source, 'static uint32_t ticks_to_wait_ms(')
+            code += function(source, f'static uint32_t {service}_step(')
             code += f"""
 int main(void) {{
- if(setjmp(done)==0){service}_task(NULL);
+ {service}_step();
  assert(begins==1&&ends==0&&finishes==1&&!pending&&terminal==PDKPASS_MANUAL_TIMED_OUT);
- waits=begins=ends=finishes=0;pending=online=acquire=disconnect_on_acquire=true;
- if(setjmp(done)==0){service}_task(NULL);
+ begins=ends=finishes=0;pending=online=acquire=disconnect_on_acquire=true;
+ {service}_step();
  assert(begins==1&&ends==1&&finishes==1&&!pending&&terminal==PDKPASS_MANUAL_OFFLINE);
  puts("Manual {service} worker: bounded lock, timeout, disconnect and owned cleanup: PASS");
 }}
@@ -863,10 +856,12 @@ int main(void) {
 #define POINTS_FORCE_COOLDOWN_MS 60000U
 #define EVENT_WAKE 1
 typedef uint32_t TickType_t;
-static int s_lock=1,s_events=1;
+static int s_lock=1;
+static bool s_worker_started=true;
 static bool s_online=false,s_time_valid=false,contention;
 static bool radio_held;
 void pdkpass_sync_hold(pdkpass_sync_service_t service,bool held) {(void)service;radio_held=held;}
+void pdkpass_sync_worker_wake(pdkpass_sync_service_t service) {assert((unsigned)service<PDKPASS_SYNC_COUNT);}
 static unsigned guaranteed_waits;
 static int64_t now_us=10;
 static int xSemaphoreTake(int lock,unsigned wait) {
@@ -877,7 +872,6 @@ static int xSemaphoreTake(int lock,unsigned wait) {
 static void xSemaphoreGive(int lock) {assert(lock==1);}
 static int64_t esp_timer_get_time(void) {return now_us;}
 static TickType_t xTaskGetTickCount(void) {return (TickType_t)(now_us/1000);}
-static void xEventGroupSetBits(int events,unsigned bits) {assert(events==1&&bits==1);}
 static size_t s_force_race;
 static bool s_force_pending,s_force_has_last_tick,s_points_force_pending;
 static bool s_points_force_has_last_tick[PDKPASS_POINTS_TARGET_COUNT];
@@ -990,12 +984,14 @@ int main(void) {
         compile_run(code)
 
     def test_worker_start_failure_never_accepts_manual_sync(self):
+        sync_source = production_source(ROOT / 'main/pdkpass_sync.c')
         for service in ('results', 'season'):
             source = production_source(ROOT / f'main/pdkpass_{service}.c')
             defines = '\n'.join(x for x in source.splitlines()
                 if x.startswith(('#define RESULTS_', '#define SEASON_', '#define POINTS_')))
             code = r"""
 #include <assert.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -1009,32 +1005,49 @@ int main(void) {
 #define ESP_ERR_INVALID_STATE 0x103
 #define pdPASS 1
 #define pdTRUE 1
-#define EVENT_WAKE 1
+#define pdFALSE 0
+#define portMAX_DELAY UINT32_MAX
 #define pdMS_TO_TICKS(x) (x)
+#define portENTER_CRITICAL(x) ((void)(x))
+#define portEXIT_CRITICAL(x) ((void)(x))
+#define SYNC_WORKER_PRIORITY 3U
+#define SYNC_WAKE_BIT(svc) (1U << (unsigned)(svc))
+#define SYNC_RECALC_BIT (1U << (unsigned)PDKPASS_SYNC_COUNT)
+#define SYNC_ALL_BITS (SYNC_WAKE_BIT(PDKPASS_SYNC_SEASON) | SYNC_WAKE_BIT(PDKPASS_SYNC_RESULTS) | SYNC_RECALC_BIT)
 typedef uint32_t TickType_t;
-static int token;
-static void *s_lock, *s_events;
+typedef uint32_t EventBits_t;
+typedef void *EventGroupHandle_t;
+typedef void *TaskHandle_t;
+static int token, s_guard;
+static void *s_lock;
+static bool s_worker_started, s_manual_connect_requested;
+static EventGroupHandle_t s_worker_events;
+static TaskHandle_t s_worker_task;
+static pdkpass_sync_step_fn s_worker_steps[PDKPASS_SYNC_COUNT];
+static int64_t s_worker_due_us[PDKPASS_SYNC_COUNT];
 static bool fail_mutex, fail_event, fail_task;
 static unsigned deleted, reports, created, loads, wakes;
 static void *xSemaphoreCreateMutex(void) {return fail_mutex ? NULL : &token;}
 static void *xEventGroupCreate(void) {return fail_event ? NULL : &token;}
 static void vEventGroupDelete(void *p) {assert(p);deleted++;}
+static EventBits_t xEventGroupWaitBits(void *p,EventBits_t b,int c,int a,TickType_t w) {(void)p;(void)b;(void)c;(void)a;(void)w;return 0;}
 static int pdkpass_http_init(void) {return ESP_OK;}
 static void pdkpass_http_report_data_failure(const char *stage,int err,size_t bytes)
 {assert(stage && err==ESP_ERR_NO_MEM);(void)bytes;reports++;}
 static void load_cache(void) {loads++;}
 static void load_team_cache(void) {loads++;}
-static void results_task(void *p) {(void)p;}
-static void season_task(void *p) {(void)p;}
+static uint32_t results_step(void) {return UINT32_MAX;}
+static uint32_t season_step(void) {return UINT32_MAX;}
+static uint32_t peer_step(void) {return 1000;}
 static int xTaskCreate(void (*fn)(void *),const char *name,unsigned stack,
- void *arg,unsigned priority,void *handle)
-{(void)fn;(void)name;(void)stack;(void)arg;(void)priority;(void)handle;
- created++;return !fail_task;}
+ void *arg,unsigned priority,TaskHandle_t *handle)
+{(void)fn;assert(strcmp(name,"pdk_sync")==0&&stack==PDKPASS_SYNC_WORKER_STACK_BYTES);
+ (void)arg;(void)priority;created++;if(fail_task)return 0;if(handle)*handle=&token;return pdPASS;}
 static int xSemaphoreTake(void *p,unsigned wait) {(void)wait;assert(p);return 1;}
 static void xSemaphoreGive(void *p) {assert(p);}
 static TickType_t xTaskGetTickCount(void) {return 100;}
 static int64_t esp_timer_get_time(void) {return 100000;}
-static void xEventGroupSetBits(void *p,unsigned bits) {assert(p&&bits==1);wakes++;}
+static void xEventGroupSetBits(void *p,unsigned bits) {assert(p&&bits!=0);wakes++;}
 static bool s_online=true,s_time_valid=true;
 void pdkpass_sync_hold(pdkpass_sync_service_t service,bool held) {(void)service;(void)held;}
 static bool s_force_pending,s_force_has_last_tick,s_points_force_pending;
@@ -1046,34 +1059,46 @@ static pdkpass_manual_status_t s_force_status,s_points_force_status[PDKPASS_POIN
 size_t pdkpass_season_race_count(void) {return 1;}
 static bool race_is_eligible(size_t race,int64_t now) {(void)now;return race==0;}
 """ + defines + '\n'
+            for sig in ['static TickType_t next_worker_wait_ticks(',
+                        'static void sync_worker_task(',
+                        'bool pdkpass_sync_worker_register(',
+                        'void pdkpass_sync_worker_wake(']:
+                code += function(sync_source, sig)
             if service == 'results':
+                code += 'static bool s_reload_pending;\n'
                 code += 'static pdkpass_results_callback_t s_callback;\n'
                 force = 'pdkpass_results_force_session(0, PDKPASS_SESSION_FP1)'
+                peer = 'PDKPASS_SYNC_SEASON'
                 code += function(source, 'pdkpass_manual_state_t pdkpass_results_force_session(')
             else:
                 code += 'static pdkpass_season_callback_t s_callback;\n'
                 force = 'pdkpass_season_force_points(PDKPASS_POINTS_DRIVERS)'
+                peer = 'PDKPASS_SYNC_RESULTS'
                 code += function(source, 'pdkpass_manual_state_t pdkpass_season_force_points(')
             code += function(source, f'esp_err_t pdkpass_{service}_start(')
             code += f"""
 int main(void) {{
  fail_task=true;
  assert(pdkpass_{service}_start(NULL)==ESP_ERR_NO_MEM);
- assert(s_events==NULL && s_lock!=NULL && deleted==1 && reports==1 && loads>0);
+ assert(!s_worker_started && s_worker_events==NULL && s_worker_task==NULL && s_lock!=NULL && deleted==1 && reports==1 && loads>0);
  assert({force}!=PDKPASS_MANUAL_RUNNING && wakes==0);
  fail_task=false;
  assert(pdkpass_{service}_start(NULL)==ESP_OK);
- assert(created==2 && s_events!=NULL);
- assert({force}==PDKPASS_MANUAL_RUNNING && wakes==1);
+ assert(created==2 && s_worker_started && s_worker_events!=NULL && s_worker_task!=NULL);
+ // 第二个同步服务注册到同一共享 pdk_sync 任务，不再额外创建第二个 FreeRTOS 任务。
+ assert(pdkpass_sync_worker_register({peer}, peer_step, 1000));
+ assert(created==2 && wakes==1);
+ assert({force}==PDKPASS_MANUAL_RUNNING && wakes==2);
  assert(pdkpass_{service}_start(NULL)==ESP_ERR_INVALID_STATE);
- s_events=NULL;s_lock=NULL;fail_mutex=true;
+ s_worker_started=false;s_worker_events=NULL;s_worker_task=NULL;memset(s_worker_steps,0,sizeof(s_worker_steps));
+ s_lock=NULL;fail_mutex=true;
  assert(pdkpass_{service}_start(NULL)==ESP_ERR_NO_MEM);
- assert(s_events==NULL && deleted==2);
+ assert(!s_worker_started && s_worker_events==NULL && deleted==1);
  assert({force}!=PDKPASS_MANUAL_RUNNING);
  fail_mutex=false;fail_event=true;
  assert(pdkpass_{service}_start(NULL)==ESP_ERR_NO_MEM);
- assert(s_events==NULL && reports==3);
- puts("Worker allocation failure, cache retention and retry: PASS");
+ assert(!s_worker_started && s_worker_events==NULL && reports==3);
+ puts("Worker allocation failure, cache retention, shared single-task registration and retry: PASS");
 }}
 """
             compile_run(code)
@@ -1087,6 +1112,7 @@ int main(void) {{
 #define REMINDER_VERSION 1U
 #define NVS_READONLY 0
 #define NVS_READWRITE 1
+#define ESP_ERR_NO_MEM 0x101
 #define ESP_ERR_NO_MEM 0x101
 typedef int nvs_handle_t;
 static void (*s_wake)(void);
@@ -1958,8 +1984,13 @@ int main(void) {
  assert(now_us==2100000); // Shared pacing persists across resources.
  assert(pdkpass_http_get("https://api.jolpi.ca/ergast/f1/",16,&json)==ESP_OK);free(json);
  assert(now_us==2100000); // Each API has an independent clock.
+ // Jolpica 10-token bucket bursts at 350 ms spacing, then throttles to 7.5 s refill.
+ for(unsigned burst=1;burst<10;burst++) {
+  assert(pdkpass_http_get("https://api.jolpi.ca/ergast/f1/",16,&json)==ESP_OK);free(json);
+  assert(now_us==2100000+(int64_t)burst*350000);
+ }
  assert(pdkpass_http_get("https://api.jolpi.ca/ergast/f1/",16,&json)==ESP_OK);free(json);
- assert(now_us==9400000);
+ assert(now_us==2100000+7500000); // 11th request waits for 1st token refill.
  reset_request();now_us=1000000;s_deadline_us=121000000;s_retry_at_us=61000000;
  chunks[0]="ok";chunk_count=1;
  assert(pdkpass_http_get("https://api.openf1.org/v1/drivers",16,&json)==ESP_OK);free(json);
@@ -1971,7 +2002,7 @@ int main(void) {
  reset_request();chunks[0]="[{}]";chunk_count=1;
  assert(pdkpass_http_array("https://example.test",reject_item,NULL)==ESP_ERR_INVALID_RESPONSE);
  assert(strstr(last_log,"stage=item-rejected"));
- // A stale reused socket recovers once on a fresh TLS client, respecting pacing.
+ // A stale reused socket recovers once on a fresh TLS client, respecting burst pacing.
  reset_request();now_us=0;s_deadline_us=120000000;s_transaction_active=true;
  chunks[0]="ok";chunk_count=1;
  assert(pdkpass_http_get("https://api.jolpi.ca/ergast/f1/2026/driverstandings/",16,&json)==ESP_OK);free(json);
@@ -1980,7 +2011,7 @@ int main(void) {
  assert(pdkpass_http_get("https://api.jolpi.ca/ergast/f1/2026/constructorstandings/?secret=private",16,&json)==ESP_OK);
  assert(json&&strcmp(json,"ok")==0);free(json);
  assert(init_calls==recovery_inits+1&&cleanup_calls==recovery_cleanups+1);
- assert(now_us==14600000&&s_deadline_us==120000000);
+ assert(now_us==1350000&&s_deadline_us==120000000);
  pdkpass_http_release();s_transaction_active=false;
  // Signed network errors (as used by handshake paths) also recover.
  reset_request();now_us=0;chunks[0]="ok";chunk_count=1;failed_attempts=1;
@@ -2013,9 +2044,9 @@ int main(void) {
  assert(pdkpass_http_get("https://api.openf1.org/v1/sessions",16,&json)==ESP_ERR_HTTP_FETCH_HEADER);
  assert(init_calls==recovery_inits+1&&!json);
  // Retry pacing cannot wait past a shorter accepted manual deadline.
- reset_request();now_us=0;s_deadline_us=5000000;failed_attempts=1;recovery_inits=init_calls;
+ reset_request();now_us=0;s_deadline_us=200000;failed_attempts=1;recovery_inits=init_calls;
  assert(pdkpass_http_get("https://api.jolpi.ca/ergast/f1/2026/constructorstandings/",16,&json)==ESP_ERR_TIMEOUT);
- assert(init_calls==recovery_inits+1&&now_us==0&&s_deadline_us==5000000&&!json);
+ assert(init_calls==recovery_inits+1&&now_us==0&&s_deadline_us==200000&&!json);
  // Both attempts share the original 30-second network deadline.
  reset_request();now_us=0;failed_attempts=1;failed_advance_us=20000000;
  async_pending=true;advance_us=5000000;recovery_inits=init_calls;
@@ -2356,16 +2387,16 @@ static int pdkpass_http_get(const char *url,size_t limit,char **body) {
  cJSON *root=node(NULL,NULL,3,NULL);pending_root=root;
  cJSON *mr=node(root,"MRData",3,NULL);
  if(calls<=2) {
-  assert(strstr(url,calls==1?"/2026/driverstandings/?limit=4&offset=0":"/2026/15/driverstandings/?limit=4&offset=4"));
-  node(mr,"total",1,mode==4&&calls==2?"5":"6");
-  node(mr,"offset",1,mode==5?"9":calls==1?"0":"4");
-  node(mr,"limit",1,mode==6?"30":"4");
+  assert(strstr(url,calls==1?"/2026/driverstandings/?limit=5&offset=0":"/2026/15/driverstandings/?limit=5&offset=5"));
+  node(mr,"total",1,mode==4&&calls==2?"6":"7");
+  node(mr,"offset",1,mode==5?"9":calls==1?"0":"5");
+  node(mr,"limit",1,mode==6?"30":"5");
   cJSON *table=node(mr,"StandingsTable",3,NULL),*lists=node(table,"StandingsLists",2,NULL);
   cJSON *list=node(lists,NULL,3,NULL);
   node(list,"season",1,mode==7?"2025":"2026");
   node(list,"round",1,mode==8&&calls==2?"16":"15");
   cJSON *rows=node(list,"DriverStandings",mode==9?3:2,NULL);
-  int start=calls==1?0:4,end=calls==1?4:6;
+  int start=calls==1?0:5,end=calls==1?5:7;
   if(mode==10)end=start; // Empty or truncated page is not a complete snapshot.
   for(int i=start;i<end;i++) {
    cJSON *row=node(rows,NULL,3,NULL);char number[16],position[16],code[4]={'A','A',(char)('A'+i),0};
@@ -2413,13 +2444,16 @@ int main(void) {
   assert(memcmp(&candidate,&old,sizeof(old))==0);assert(!pending_root);
  }
  mode=0;calls=pauses=0;assert(fetch_standings(now,&candidate));
- assert(calls==3&&pauses==2&&candidate.driver_count==6);
+ assert(calls==3&&pauses==0&&candidate.driver_count==7);
  assert(candidate.drivers[0].points_tenths==2920&&candidate.drivers[1].points_tenths==255);
  assert(strcmp(candidate.drivers[0].first_name,"KIMI")==0);
  assert(strcmp(candidate.drivers[0].team,"MERCEDES")==0&&candidate.drivers[0].accent==0x00A19C);
  assert(strcmp(candidate.drivers[5].team,"MULTIPLE TEAMS")==0);
  assert(strcmp(candidate.standings_as_of,"26 SEP")==0);
- calls=pauses=0;assert(fetch_standings(now-12*3600,&candidate)); // Published points before the scheduled race.
+ // 同轮次 300 秒 TTL 内复用已校验的分站日期，跳过第三次 /2026/15/ 请求；超出 TTL 后重新请求。
+ calls=0;assert(fetch_standings(now+120,&candidate)&&calls==2);
+ calls=0;assert(fetch_standings(now+301,&candidate)&&calls==3);
+ calls=pauses=0;assert(fetch_standings(now-12*3600,&candidate)&&calls==3); // Published points before the scheduled race.
  puts("Jolpica: complete pages, pinned round, decimal points, metadata, atomic failures: PASS");
 }
 '''
@@ -2533,13 +2567,13 @@ static int pdkpass_http_get(const char *url,size_t limit,char **body) {
  *body=malloc(3);strcpy(*body,"{}");if(mode==4)return ESP_OK;
  cJSON *root=node(NULL,NULL,3,NULL);pending_root=root;cJSON *mr=node(root,"MRData",3,NULL);
  if(calls<3) {
-  assert(strstr(url,calls==1?"/2026/constructorstandings/?limit=4&offset=0":"/2026/15/constructorstandings/?limit=4&offset=4"));
-  node(mr,"total",1,mode==5&&calls==2?"7":"6");
-  node(mr,"limit",1,"4");node(mr,"offset",1,mode==6?"0":calls==1?"0":"4");
+  assert(strstr(url,calls==1?"/2026/constructorstandings/?limit=8&offset=0":"/2026/15/constructorstandings/?limit=8&offset=8"));
+  node(mr,"total",1,mode==5&&calls==2?"12":"11");
+  node(mr,"limit",1,"8");node(mr,"offset",1,mode==6?"0":calls==1?"0":"8");
   cJSON *table=node(mr,"StandingsTable",3,NULL),*lists=node(table,"StandingsLists",2,NULL),*list=node(lists,NULL,3,NULL);
   node(list,"season",1,mode==7?"2025":"2026");node(list,"round",1,mode==8&&calls==2?"16":"15");
   cJSON *rows=node(list,"ConstructorStandings",2,NULL);
-  int start=calls==1?0:4,end=calls==1?4:6;if(mode==9)end--;
+  int start=calls==1?0:8,end=calls==1?8:11;if(mode==9)end--;
   for(int i=start;i<end;i++) {
    char rank[4],id[16];snprintf(rank,sizeof(rank),"%d",i+1);snprintf(id,sizeof(id),"team%d",i);
    cJSON *row=node(rows,NULL,3,NULL);node(row,"position",1,mode==10?"1":rank);
@@ -2574,7 +2608,7 @@ int main(void) {
   assert(memcmp(&old,&candidate,sizeof(old))==0&&!pending_root);
  }
  mode=0;calls=pauses=0;assert(fetch_team_standings(now,&candidate));
- assert(candidate.count==6&&calls==3&&pauses==2);
+ assert(candidate.count==11&&calls==3&&pauses==0);
  assert(candidate.teams[0].points_tenths==5030&&candidate.teams[1].points_tenths==105);
  assert(!strcmp(candidate.teams[0].name,"MERCEDES")&&candidate.teams[0].accent==0x00A19C);
  assert(!strcmp(candidate.teams[1].name,"NEW TEAM"));assert(!strcmp(candidate.as_of,"26 SEP"));
@@ -2593,6 +2627,7 @@ void pdkpass_sync_mark_success(pdkpass_sync_status_t status,int64_t utc) {
 }
 #define NVS_READONLY 0
 #define NVS_READWRITE 1
+#define ESP_ERR_NO_MEM 0x101
 typedef int nvs_handle_t;
 static const char *NVS_NAMESPACE="test";
 static pdkpass_season_snapshot_t s_season={.year=2026};
@@ -2869,11 +2904,10 @@ int main(void) {
     def test_repeated_offline_status_does_not_requeue_sync(self):
         source = production_source(ROOT / 'main/pdkpass_results.c')
         code = PRELUDE + r'''
-#define EVENT_WAKE 1
-static int s_events=1, wakes;
-static bool s_online;
-static void xEventGroupSetBits(int events,int bits) {
- (void)events;assert(bits==EVENT_WAKE);wakes++;
+static bool s_worker_started=true, s_online;
+static int wakes;
+void pdkpass_sync_worker_wake(pdkpass_sync_service_t service) {
+ assert(service==PDKPASS_SYNC_RESULTS);wakes++;
 }
 '''
         code += function(source, 'void pdkpass_results_set_online(')
@@ -2912,20 +2946,12 @@ static int64_t esp_timer_get_time(void) {return 0;}
 #define pdFALSE 0
 #define EVENT_WAKE 1
 #define SEASON_MIN_REPEAT_SECONDS 600
-static int s_events, cursor, requests, transactions, synchronizations;
+static int requests, transactions, synchronizations;
 static int64_t now_ms, s_last_attempt_utc;
-static bool online, disconnect_on_lock;
-static jmp_buf done;
+static bool online, disconnect_on_lock, s_manual_connect_requested;
 static pdkpass_sync_policy_t policy;
 static int64_t fake_time(void *p) {(void)p;return now_ms/1000;}
 #define time fake_time
-static void xEventGroupWaitBits(int e,int b,int c,int a,unsigned wait) {
- (void)e;(void)b;(void)c;(void)a;(void)wait;
- static const int64_t times[]={1000000,1010000,1020000,4610000,4620000};
- static const bool states[]={false,true,false,false,true};
- if(cursor==5) longjmp(done,1);
- now_ms=times[cursor];online=states[cursor++];
-}
 static bool network_ready(void) {return online;}
 static bool points_force_pending(void) {return false;}
 static bool take_points_force(void) {return false;}
@@ -2948,14 +2974,17 @@ void pdkpass_sync_mark_success(pdkpass_sync_status_t service,int64_t utc) {
 }
 static int64_t next_sync_deadline(int64_t now) {return now+3600;}
 '''
-        code += function(source, 'static void season_task(')
+        code += function(source, 'static uint32_t ticks_to_wait_ms(')
+        code += function(source, 'static uint32_t season_step(')
         code += r'''
 int main(void) {
- if(setjmp(done)==0) season_task(NULL);
+ static const int64_t times[]={1000000,1010000,1020000,4610000,4620000};
+ static const bool states[]={false,true,false,false,true};
+ for(unsigned c=0;c<5;c++) {now_ms=times[c];online=states[c];season_step();}
  assert(requests==2&&transactions==2&&synchronizations==2);
- cursor=requests=transactions=synchronizations=0;s_last_attempt_utc=0;
+ requests=transactions=synchronizations=0;s_last_attempt_utc=0;
  memset(&policy,0,sizeof(policy));disconnect_on_lock=true;
- if(setjmp(done)==0) season_task(NULL);
+ for(unsigned c=0;c<5;c++) {now_ms=times[c];online=states[c];season_step();}
  assert(transactions==2&&synchronizations==0);
  puts("real season worker: offline deadlines, reconnect and shutdown race: PASS");
 }
@@ -3457,15 +3486,9 @@ static int64_t esp_timer_get_time(void) {return 0;}
 #define portMAX_DELAY UINT32_MAX
 #define portTICK_PERIOD_MS 1
 #include "pdkpass_network.h"
-static jmp_buf done;
-static int s_events=1;
-static bool s_cache_dirty;
+static bool s_cache_dirty, s_manual_connect_requested;
 static size_t s_requested_race=SIZE_MAX;
-static unsigned waits, processed, begins, ends, plans, wait_ms;
-static void xEventGroupWaitBits(int e,int b,int c,int a,TickType_t ticks) {
- (void)e;(void)b;(void)c;(void)a;(void)ticks;
- if(waits++==2) longjmp(done,1);
-}
+static unsigned processed, begins, ends, plans, wait_ms;
 uint32_t pdkpass_sync_wait_ms(pdkpass_sync_service_t service) {
  assert(service==PDKPASS_SYNC_RESULTS);return wait_ms;
 }
@@ -3507,11 +3530,13 @@ static void process_race(size_t index,int64_t utc) {
 }
 """
         code += function(source, 'static bool request_pending(')
-        code += function(source, 'static void results_task(')
+        code += function(source, 'static uint32_t ticks_to_wait_ms(')
+        code += function(source, 'static uint32_t results_step(')
         code += r"""
 int main(void) {
  s_lock=1;
- if(setjmp(done)==0) results_task(NULL);
+ results_step();
+ results_step();
  assert(processed==2 && begins==2 && ends==2 && plans==2);
  puts("Manual results request survives an in-flight HTTP deadline update: PASS");
 }
@@ -3819,11 +3844,12 @@ static race_cache_t s_cache[PDKPASS_MAX_RACES];
 static pdkpass_podium_driver_t s_profiles[PDKPASS_RESULT_PROFILE_LIMIT];
 static size_t s_requested_race = SIZE_MAX, s_priority_race = SIZE_MAX, s_history_cursor;
 static int64_t s_priority_until_utc;
-static int s_events=1, sync_plan_calls, wake_calls;
+static bool s_worker_started=true;
+static int sync_plan_calls, wake_calls;
 static time_t fake_now;
 static time_t fake_time(time_t *out) {(void)out;return fake_now;}
 #define time fake_time
-static void xEventGroupSetBits(int events,int bits) {(void)events;(void)bits;wake_calls++;}
+void pdkpass_sync_worker_wake(pdkpass_sync_service_t service) {assert(service==PDKPASS_SYNC_RESULTS);wake_calls++;}
 void pdkpass_sync_plan(pdkpass_sync_service_t service,uint32_t delay) {
  assert(service==PDKPASS_SYNC_RESULTS && delay==0);sync_plan_calls++;
 }
@@ -4184,6 +4210,7 @@ int main(void) {
         code = PRELUDE + defines + '\n' + types + r'''
 #define NVS_READONLY 0
 #define NVS_READWRITE 1
+#define ESP_ERR_NO_MEM 0x101
 static const char *NVS_NAMESPACE="test", *NVS_KEY="season";
 typedef int nvs_handle_t;
 static const void *payload;
@@ -4261,42 +4288,37 @@ int main(void) {
         compile_run(code)
 
     def test_sync_menu_distinguishes_legacy_cache_from_never_synced(self):
-        source = production_source(ROOT / 'main/pdkpass_ui.c')
-        code = '#define _POSIX_C_SOURCE 200809L\n' + PRELUDE + r'''
-#include "pdkpass_sync_policy.h"
-#define BEIJING_OFFSET_SECONDS 28800LL
-'''
-        code += function(source, 'static void format_sync_line(')
-        code += r'''
+        code = PRELUDE + r'''
+#include "pdkpass_ui_core.h"
 int main(void) {
  char line[32];
- format_sync_line(PDKPASS_SYNC_STATUS_CALENDAR,2026,0,false,line,sizeof(line));
+ pdkpass_ui_format_sync_line(PDKPASS_SYNC_STATUS_CALENDAR,2026,0,false,line,sizeof(line));
  assert(strcmp(line,"CAL SYNC NEVER")==0);
- format_sync_line(PDKPASS_SYNC_STATUS_CALENDAR,2026,0,true,line,sizeof(line));
+ pdkpass_ui_format_sync_line(PDKPASS_SYNC_STATUS_CALENDAR,2026,0,true,line,sizeof(line));
  assert(strcmp(line,"CAL CACHE DATE?")==0);
- format_sync_line(PDKPASS_SYNC_STATUS_RESULTS,2026,0,true,line,sizeof(line));
+ pdkpass_ui_format_sync_line(PDKPASS_SYNC_STATUS_RESULTS,2026,0,true,line,sizeof(line));
  assert(strcmp(line,"RESULT CACHE DATE?")==0);
- format_sync_line(PDKPASS_SYNC_STATUS_RESULTS,2026,0,false,line,sizeof(line));
+ pdkpass_ui_format_sync_line(PDKPASS_SYNC_STATUS_RESULTS,2026,0,false,line,sizeof(line));
  assert(strcmp(line,"RESULTS NEVER")==0);
- format_sync_line(PDKPASS_SYNC_STATUS_CALENDAR,2026,1767225600LL,true,line,sizeof(line));
+ pdkpass_ui_format_sync_line(PDKPASS_SYNC_STATUS_CALENDAR,2026,1767225600LL,true,line,sizeof(line));
  assert(strcmp(line,"CAL SYNC 26.01.01")==0);
  // The UTC boundary at 16:00 is Beijing New Year, not the preceding season.
- format_sync_line(PDKPASS_SYNC_STATUS_CALENDAR,2027,1798732799LL,false,line,sizeof(line));
+ pdkpass_ui_format_sync_line(PDKPASS_SYNC_STATUS_CALENDAR,2027,1798732799LL,false,line,sizeof(line));
  assert(strcmp(line,"CAL 2027 NO SYNC")==0);
- format_sync_line(PDKPASS_SYNC_STATUS_RESULTS,2027,1798732799LL,false,line,sizeof(line));
+ pdkpass_ui_format_sync_line(PDKPASS_SYNC_STATUS_RESULTS,2027,1798732799LL,false,line,sizeof(line));
  assert(strcmp(line,"RESULT 2027 NO SYNC")==0);
- format_sync_line(PDKPASS_SYNC_STATUS_RESULTS,2027,1798732799LL,true,line,sizeof(line));
+ pdkpass_ui_format_sync_line(PDKPASS_SYNC_STATUS_RESULTS,2027,1798732799LL,true,line,sizeof(line));
  assert(strcmp(line,"RESULT CACHE DATE?")==0);
- format_sync_line(PDKPASS_SYNC_STATUS_CALENDAR,2027,1798732800LL,false,line,sizeof(line));
+ pdkpass_ui_format_sync_line(PDKPASS_SYNC_STATUS_CALENDAR,2027,1798732800LL,false,line,sizeof(line));
  assert(strcmp(line,"CAL SYNC 27.01.01")==0);
- format_sync_line(PDKPASS_SYNC_STATUS_DRIVERS,2026,1767225600LL,true,line,sizeof(line));
+ pdkpass_ui_format_sync_line(PDKPASS_SYNC_STATUS_DRIVERS,2026,1767225600LL,true,line,sizeof(line));
  assert(strcmp(line,"DRIVERS 26.01.01")==0);
- format_sync_line(PDKPASS_SYNC_STATUS_TEAMS,2026,0,true,line,sizeof(line));
+ pdkpass_ui_format_sync_line(PDKPASS_SYNC_STATUS_TEAMS,2026,0,true,line,sizeof(line));
  assert(strcmp(line,"TEAMS CACHE DATE?")==0);
  puts("sync menu distinguishes old cache, no cache and dated sync: PASS");
 }
 '''
-        compile_run(code)
+        compile_run(code, ['main/pdkpass_ui_core.c', 'main/pdkpass_results_core.c', 'main/pdkpass_season_core.c'])
 
     def test_battery_warning_has_contrasting_background(self):
         source = production_source(ROOT / 'main/pdkpass_ui.c')
@@ -4347,6 +4369,7 @@ int main(void) {
 #define NVS_NAMESPACE "test"
 #define NVS_READONLY 0
 #define NVS_READWRITE 1
+#define ESP_ERR_NO_MEM 0x101
 #define ESP_ERR_INVALID_ARG 2
 typedef int nvs_handle_t;
 static pdkpass_wifi_profiles_t s_profiles={.version=1}, persisted, pending;
@@ -4790,22 +4813,11 @@ int main(void) {
 #define RESULTS_LOAD_RETRY_MS 5000U
 #define RESULTS_BACKFILL_DELAY_MS 5000U
 #define SEASON_MIN_REPEAT_SECONDS 300
-static jmp_buf done;
-static int s_events=1;
-static bool pending,online,s_cache_dirty,fail_connect_request;
-static unsigned cursor,retries,begins,ends,finishes,processed,mode;
+static bool pending,online,s_cache_dirty,fail_connect_request,s_manual_connect_requested;
+static unsigned retries,begins,ends,finishes,processed;
 static int64_t now_us,s_last_attempt_utc;
 static pdkpass_manual_state_t terminal;
 static int64_t esp_timer_get_time(void) {return now_us;}
-static void xEventGroupWaitBits(int e,int bits,int clear,int all,unsigned wait) {
- (void)e;(void)bits;(void)clear;(void)all;
- if(cursor==3)longjmp(done,1);
- if(cursor==1)assert(wait==1000); // Keep request pending and poll without busy-spinning.
- now_us=cursor*1000000LL;
- online=mode==0&&cursor==2;
- if(mode==1&&cursor==2)now_us=120000000LL;
- cursor++;
-}
 static bool points_force_pending(void) {return pending;}
 static bool manual_race_pending(void) {return pending;}
 static bool network_ready(void) {return online;}
@@ -4839,28 +4851,29 @@ static TickType_t next_scheduled_wait(int64_t now) {(void)now;return 3600000;}
 static size_t select_race(int64_t now) {(void)now;assert(false);return SIZE_MAX;}
 static void process_race(size_t race,int64_t now) {(void)race;(void)now;assert(false);}
 '''
-            code += function(source, f'static void {service}_task(')
+            code += function(source, 'static uint32_t ticks_to_wait_ms(')
+            code += function(source, f'static uint32_t {service}_step(')
             code += f'''
 int main(void) {{
- pending=true;mode=0;
- if(setjmp(done)==0){service}_task(NULL);
+ pending=true;online=false;now_us=0;
+ assert({service}_step()==1000); // Keep request pending and poll without busy-spinning.
+ now_us=1000000LL;assert({service}_step()==1000);
+ now_us=2000000LL;online=true;{service}_step();
  assert(retries==1&&begins==1&&ends==1&&processed==1&&finishes==1);
  assert(!pending&&terminal==PDKPASS_MANUAL_UPDATED);
- cursor=retries=begins=ends=processed=finishes=0;pending=true;online=false;mode=1;
- if(setjmp(done)==0){service}_task(NULL);
+ retries=begins=ends=processed=finishes=0;pending=true;online=false;s_manual_connect_requested=false;now_us=0;
+ assert({service}_step()==1000);
+ now_us=120000000LL;{service}_step();
  assert(retries==1&&begins==0&&ends==0&&finishes==1&&!pending);
  assert(terminal==PDKPASS_MANUAL_TIMED_OUT);
- cursor=retries=begins=ends=processed=finishes=0;pending=true;online=false;mode=2;
+ retries=begins=ends=processed=finishes=0;pending=true;online=false;s_manual_connect_requested=false;now_us=0;
  fail_connect_request=true;
- if(setjmp(done)==0){service}_task(NULL);
+ {service}_step();
  assert(retries==1&&begins==0&&ends==0&&finishes==1&&!pending);
  assert(terminal==PDKPASS_MANUAL_OFFLINE);
  puts("Offline manual {service}: connect once, preserve queued work, run after IP, timeout and allocation failure: PASS");
 }}
 '''
-            # An immediate failure uses the background wait, rather than a connection poll.
-            code = code.replace('if(cursor==1)assert(wait==1000);',
-                                'if(cursor==1&&!fail_connect_request)assert(wait==1000);')
             compile_run(code)
 
     def test_manual_hold_blocks_parking_without_overwriting_background_deadline(self):
@@ -4912,6 +4925,7 @@ typedef int nvs_handle_t;
 typedef struct {uint8_t app_elf_sha256[32];} esp_app_desc_t;
 #define NVS_READONLY 0
 #define NVS_READWRITE 1
+#define ESP_ERR_NO_MEM 0x101
 #define ESP_ERR_NVS_NOT_FOUND 9
 #define ESP_ERR_NVS_INVALID_LENGTH 10
 #define ESP_ERR_NVS_TYPE_MISMATCH 11
@@ -5119,6 +5133,7 @@ int main(void) {
         code = PRELUDE + r'''
 #include "pdkpass_model.h"
 #include "pdkpass_reminder.h"
+#include "pdkpass_ui_core.h"
 static pdkpass_season_snapshot_t s_season;
 static bool s_schedule_retry, schedule_busy;
 static unsigned result_reads, schedule_reads;
@@ -5176,7 +5191,7 @@ int main(void) {
  puts("Round metadata: partial schedule, changed session ID, sprint and busy retry: PASS");
 }
 '''
-        compile_run(code)
+        compile_run(code, ['main/pdkpass_ui_core.c', 'main/pdkpass_results_core.c', 'main/pdkpass_season_core.c'])
 
     def test_busy_is_distinct_from_missing(self):
         source = production_source(ROOT / 'main/pdkpass_reminder.c')

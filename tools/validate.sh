@@ -30,6 +30,11 @@ run_static_checks() {
         -o "${test_dir}/test_ui_pixel_math"
     "${test_dir}/test_ui_pixel_math"
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+        tests/test_pdkpass_ui_core.c main/pdkpass_ui_core.c \
+        main/pdkpass_results_core.c main/pdkpass_season_core.c \
+        -o "${test_dir}/test_pdkpass_ui_core"
+    "${test_dir}/test_pdkpass_ui_core"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
         tests/test_pdkpass_model.c main/pdkpass_model.c \
         -o "${test_dir}/test_pdkpass_model"
     "${test_dir}/test_pdkpass_model"

@@ -1,17 +1,7 @@
 #pragma once
 
 #include "lvgl.h"
-
-#define UI_SKY        0x1689E8
-#define UI_SKY_DARK   0x0872C9
-#define UI_INK        0x17202A
-#define UI_PAPER      0xF4F4EA
-#define UI_GRASS      0x82BE2D
-#define UI_GRASS_DARK 0x55951D
-#define UI_YELLOW     0xFFD928
-#define UI_ORANGE     0xFFB23E
-#define UI_RED        0xE43B2F
-#define UI_MUTED      0xD9E7EC
+#include "ui_pixel_math.h"
 
 lv_obj_t *ui_pixel_screen_create(const char *title);
 void ui_pixel_screen_set_title(lv_obj_t *screen, const char *title);

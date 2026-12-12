@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+- Disable the unused BLE/NimBLE stack in the main application and consolidate calendar and session-result synchronization onto one shared background worker to reclaim internal SRAM and flash headroom. Replace flat Jolpica inter-request delays with a 10-token bucket, short-TTL same-round date reuse and larger bounded page sizes (5 drivers, 8 constructors) to cut standings refresh latency and Wi-Fi radio active time while staying within API rate limits; reuse LVGL widgets in place across home, track-detail and session-result navigation.
+
 - Use a masked single-line editor for setup Wi-Fi passwords with a Show password option. Follow FMO's scripted submission and clear the previous password when switching networks. Verify the strong-password prompt on an iPhone after installing the update.
 
 - Keep scheduled sessions and reminders when OpenF1 returns a partial weekend, and continue checking for missing results. Read one set of round metadata for the home, track and results pages and load driver profiles only for the selected podium.

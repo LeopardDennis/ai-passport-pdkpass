@@ -6,6 +6,18 @@
 #include <string.h>
 
 #define PDKPASS_RESULT_DELAY_SECONDS 1800LL
+#ifndef PDKPASS_PODIUM_SIZE
+#define PDKPASS_PODIUM_SIZE 3
+#endif
+
+typedef struct {
+    unsigned position;
+    char code[4];
+    char name[32];
+    char team[24];
+    uint32_t accent;
+    bool has_accent;
+} pdkpass_podium_driver_t;
 
 typedef enum {
     PDKPASS_SESSION_FP1 = 0,

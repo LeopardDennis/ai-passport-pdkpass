@@ -11,7 +11,6 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/event_groups.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nvs.h"
@@ -25,8 +24,6 @@
 #include <string.h>
 #include <time.h>
 
-#define SEASON_TASK_STACK 9216
-#define SEASON_TASK_PRIORITY 3
 #define SEASON_CACHE_MAGIC 0x50444B53U
 #define SEASON_CACHE_VERSION 3U
 #define SEASON_CACHE_PREVIOUS_VERSION 2U
@@ -34,8 +31,6 @@
 #define SEASON_CACHE_LEGACY_VERSION 1U
 #define SEASON_MIN_REPEAT_SECONDS (5LL * 60LL)
 #define POINTS_FORCE_COOLDOWN_MS 60000U
-
-#define EVENT_WAKE BIT0
 
 typedef struct {
     uint32_t magic;
@@ -91,7 +86,8 @@ static const char *TAG = "pdkpass_season";
 static const char *NVS_NAMESPACE = "pdk_season";
 static const char *NVS_KEY = "current";
 static SemaphoreHandle_t s_lock;
-static EventGroupHandle_t s_events;
+static bool s_worker_started;
+static bool s_manual_connect_requested;
 static pdkpass_season_snapshot_t s_season;
 static pdkpass_team_snapshot_t s_teams;
 #define TEAM_CACHE_MAGIC 0x5044544DU
@@ -777,108 +773,109 @@ static TickType_t offline_wait(uint32_t network_wait_ms, int64_t now_utc)
     return wait == UINT32_MAX ? portMAX_DELAY : pdMS_TO_TICKS(wait);
 }
 
-static void season_task(void *arg)
+static uint32_t ticks_to_wait_ms(TickType_t delay)
 {
-    (void)arg;
-    bool manual_connect_requested = false;
-    TickType_t delay = portMAX_DELAY;
-    for (;;) {
-        xEventGroupWaitBits(s_events, EVENT_WAKE, pdTRUE, pdFALSE, delay);
-        refresh_builtin_year((int64_t)time(NULL));
-        uint32_t wait_ms = points_force_pending() ? 0 :
-                           pdkpass_sync_wait_ms(PDKPASS_SYNC_SEASON);
-        if (!network_ready()) {
-            if (points_force_pending()) {
-                uint32_t connect_wait = pdkpass_manual_connect_wait_ms(
-                    manual_deadline(), esp_timer_get_time());
-                bool failed = connect_wait && !manual_connect_requested &&
-                    pdkpass_network_request(PDKPASS_NETWORK_RETRY) != ESP_OK;
-                if (!connect_wait || failed) {
-                    if (take_points_force()) finish_points_force(failed
-                        ? PDKPASS_MANUAL_OFFLINE : PDKPASS_MANUAL_TIMED_OUT);
-                    manual_connect_requested = false;
-                } else {
-                    manual_connect_requested = true;
-                    delay = pdMS_TO_TICKS(connect_wait);
-                    continue;
-                }
-            } else manual_connect_requested = false;
-            if (!wait_ms) pdkpass_network_request(PDKPASS_NETWORK_SYNC);
-            delay = offline_wait(wait_ms, (int64_t)time(NULL));
-            continue;
-        }
-        manual_connect_requested = false;
-        if (wait_ms) { delay = pdMS_TO_TICKS(wait_ms); continue; }
-        int64_t now_utc = (int64_t)time(NULL);
-        if (take_points_force()) {
-            if (pdkpass_http_begin_until(manual_deadline())) {
-                pdkpass_manual_state_t state = network_ready()
-                    ? synchronize_manual_points((int64_t)time(NULL)) : PDKPASS_MANUAL_OFFLINE;
-                finish_points_force(state);
-                pdkpass_http_end();
-            } else finish_points_force(PDKPASS_MANUAL_TIMED_OUT);
-            uint32_t resume_ms = pdkpass_sync_wait_ms(PDKPASS_SYNC_SEASON);
-            delay = resume_ms ? pdMS_TO_TICKS(resume_ms) : 1;
-            continue;
-        }
-        if (s_last_attempt_utc != 0 && now_utc >= s_last_attempt_utc &&
-            now_utc - s_last_attempt_utc < SEASON_MIN_REPEAT_SECONDS) {
-            delay = pdMS_TO_TICKS((uint32_t)(s_last_attempt_utc + SEASON_MIN_REPEAT_SECONDS - now_utc) * 1000U);
-            pdkpass_sync_plan(PDKPASS_SYNC_SEASON, delay * portTICK_PERIOD_MS);
-            continue;
-        }
-        pdkpass_http_begin();
-        if (!network_ready()) { pdkpass_http_end(); delay = 1; continue; }
-        now_utc = (int64_t)time(NULL);
-        s_last_attempt_utc = now_utc;
-        s_auto_sync = true;
-        bool success = synchronize(now_utc);
-        s_auto_sync = false;
-        pdkpass_http_end();
-        int64_t finished = (int64_t)time(NULL);
-        // Compute from the attempt start so a due boundary crossed while HTTP
-        // was active is not silently skipped.
-        int64_t deadline = s_domain_due[0];
-        for (unsigned i = 1; i < 3; i++)
-            if (s_domain_due[i] < deadline) deadline = s_domain_due[i];
-        if (!success && !deadline) {
-            deadline = finished + SEASON_MIN_REPEAT_SECONDS;
-        }
-        int64_t seconds = deadline > finished ? deadline - finished : 1LL;
-        delay = pdMS_TO_TICKS((uint32_t)seconds * 1000U);
-        pdkpass_sync_plan(PDKPASS_SYNC_SEASON, (uint32_t)seconds * 1000U);
+    if (delay == portMAX_DELAY) return UINT32_MAX;
+    uint64_t ms = (uint64_t)delay * portTICK_PERIOD_MS;
+    return ms >= UINT32_MAX ? UINT32_MAX - 1U : (uint32_t)ms;
+}
+
+// 在共享同步 Worker ("pdk_sync") 上执行一次赛历/积分同步状态机迭代，返回下次等待毫秒数。
+static uint32_t season_step(void)
+{
+    refresh_builtin_year((int64_t)time(NULL));
+    uint32_t wait_ms = points_force_pending() ? 0 :
+                       pdkpass_sync_wait_ms(PDKPASS_SYNC_SEASON);
+    if (!network_ready()) {
+        if (points_force_pending()) {
+            uint32_t connect_wait = pdkpass_manual_connect_wait_ms(
+                manual_deadline(), esp_timer_get_time());
+            bool failed = connect_wait && !s_manual_connect_requested &&
+                pdkpass_network_request(PDKPASS_NETWORK_RETRY) != ESP_OK;
+            if (!connect_wait || failed) {
+                if (take_points_force()) finish_points_force(failed
+                    ? PDKPASS_MANUAL_OFFLINE : PDKPASS_MANUAL_TIMED_OUT);
+                s_manual_connect_requested = false;
+            } else {
+                s_manual_connect_requested = true;
+                return ticks_to_wait_ms(pdMS_TO_TICKS(connect_wait));
+            }
+        } else s_manual_connect_requested = false;
+        if (!wait_ms) pdkpass_network_request(PDKPASS_NETWORK_SYNC);
+        return ticks_to_wait_ms(offline_wait(wait_ms, (int64_t)time(NULL)));
     }
+    s_manual_connect_requested = false;
+    if (wait_ms) return ticks_to_wait_ms(pdMS_TO_TICKS(wait_ms));
+    int64_t now_utc = (int64_t)time(NULL);
+    if (take_points_force()) {
+        if (pdkpass_http_begin_until(manual_deadline())) {
+            pdkpass_manual_state_t state = network_ready()
+                ? synchronize_manual_points((int64_t)time(NULL)) : PDKPASS_MANUAL_OFFLINE;
+            finish_points_force(state);
+            pdkpass_http_end();
+        } else finish_points_force(PDKPASS_MANUAL_TIMED_OUT);
+        uint32_t resume_ms = pdkpass_sync_wait_ms(PDKPASS_SYNC_SEASON);
+        return ticks_to_wait_ms(resume_ms ? pdMS_TO_TICKS(resume_ms) : 1);
+    }
+    if (s_last_attempt_utc != 0 && now_utc >= s_last_attempt_utc &&
+        now_utc - s_last_attempt_utc < SEASON_MIN_REPEAT_SECONDS) {
+        TickType_t delay = pdMS_TO_TICKS(
+            (uint32_t)(s_last_attempt_utc + SEASON_MIN_REPEAT_SECONDS - now_utc) * 1000U);
+        pdkpass_sync_plan(PDKPASS_SYNC_SEASON, delay * portTICK_PERIOD_MS);
+        return ticks_to_wait_ms(delay);
+    }
+    pdkpass_http_begin();
+    if (!network_ready()) {
+        pdkpass_http_end();
+        return ticks_to_wait_ms(1);
+    }
+    now_utc = (int64_t)time(NULL);
+    s_last_attempt_utc = now_utc;
+    s_auto_sync = true;
+    bool success = synchronize(now_utc);
+    s_auto_sync = false;
+    pdkpass_http_end();
+    int64_t finished = (int64_t)time(NULL);
+    // Compute from the attempt start so a due boundary crossed while HTTP
+    // was active is not silently skipped.
+    int64_t deadline = s_domain_due[0];
+    for (unsigned i = 1; i < 3; i++)
+        if (s_domain_due[i] < deadline) deadline = s_domain_due[i];
+    if (!success && !deadline) {
+        deadline = finished + SEASON_MIN_REPEAT_SECONDS;
+    }
+    int64_t seconds = deadline > finished ? deadline - finished : 1LL;
+    TickType_t delay = pdMS_TO_TICKS((uint32_t)seconds * 1000U);
+    pdkpass_sync_plan(PDKPASS_SYNC_SEASON, (uint32_t)seconds * 1000U);
+    return ticks_to_wait_ms(delay);
 }
 
 esp_err_t pdkpass_season_start(pdkpass_season_callback_t callback)
 {
-    if (s_events) return ESP_ERR_INVALID_STATE;
+    if (s_worker_started) return ESP_ERR_INVALID_STATE;
     if (pdkpass_http_init() != ESP_OK) return ESP_ERR_NO_MEM;
     if (!s_lock) s_lock = xSemaphoreCreateMutex();
-    s_events = xEventGroupCreate();
-    if (!s_lock || !s_events) {
-        if (s_events) vEventGroupDelete(s_events);
-        s_events = NULL;
+    if (!s_lock) {
         pdkpass_http_report_data_failure("season-startup", ESP_ERR_NO_MEM, 0);
         return ESP_ERR_NO_MEM;
     }
     s_callback = callback;
+    s_manual_connect_requested = false;
     load_cache();
     load_team_cache();
-    if (xTaskCreate(season_task, "pdk_season", SEASON_TASK_STACK, NULL,
-                    SEASON_TASK_PRIORITY, NULL) != pdPASS) {
+    if (!pdkpass_sync_worker_register(PDKPASS_SYNC_SEASON, season_step, UINT32_MAX)) {
         // Preserve readable caches, but never accept work without a worker.
-        vEventGroupDelete(s_events);
-        s_events = NULL;
-        pdkpass_http_report_data_failure("season-task", ESP_ERR_NO_MEM, SEASON_TASK_STACK);
+        pdkpass_http_report_data_failure("season-task", ESP_ERR_NO_MEM,
+                                         PDKPASS_SYNC_WORKER_STACK_BYTES);
         return ESP_ERR_NO_MEM;
     }
+    s_worker_started = true;
     return ESP_OK;
 }
 
 void pdkpass_season_set_network(bool online, bool time_valid)
 {
-    if (!s_lock || !s_events) return;
+    if (!s_lock || !s_worker_started) return;
     bool wake = false;
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) == pdTRUE) {
         wake = time_valid && (!s_time_valid || (online && !s_online));
@@ -886,13 +883,13 @@ void pdkpass_season_set_network(bool online, bool time_valid)
         s_time_valid = time_valid;
         xSemaphoreGive(s_lock);
     }
-    if (wake) xEventGroupSetBits(s_events, EVENT_WAKE);
+    if (wake) pdkpass_sync_worker_wake(PDKPASS_SYNC_SEASON);
 }
 
 pdkpass_manual_state_t pdkpass_season_force_points(pdkpass_points_target_t target)
 {
     if ((unsigned)target >= PDKPASS_POINTS_TARGET_COUNT) return PDKPASS_MANUAL_FAILED;
-    if (!s_lock || !s_events || xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
+    if (!s_lock || !s_worker_started || xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE)
         return PDKPASS_MANUAL_BUSY;
     TickType_t now = xTaskGetTickCount();
     pdkpass_manual_state_t result = PDKPASS_MANUAL_RUNNING;
@@ -914,7 +911,7 @@ pdkpass_manual_state_t pdkpass_season_force_points(pdkpass_points_target_t targe
     }
     xSemaphoreGive(s_lock);
     if (result == PDKPASS_MANUAL_RUNNING) {
-        xEventGroupSetBits(s_events, EVENT_WAKE);
+        pdkpass_sync_worker_wake(PDKPASS_SYNC_SEASON);
     }
     return result;
 }

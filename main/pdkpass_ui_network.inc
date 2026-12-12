@@ -63,38 +63,6 @@ static void render_wifi_setup(void)
     render_wifi_setup_info();
 }
 
-static void format_sync_line(pdkpass_sync_status_t service, unsigned season_year,
-                             int64_t last, bool cached, char *line, size_t size)
-{
-    static const char *const labels[] = {"CAL SYNC", "RESULTS", "DRIVERS", "TEAMS"};
-    static const char *const cache_labels[] = {"CAL", "RESULT", "DRIVERS", "TEAMS"};
-    if ((unsigned)service >= PDKPASS_SYNC_STATUS_COUNT) { if (size) line[0] = '\0'; return; }
-    const char *label = labels[service];
-    bool other_season = false;
-    if (last > 0) {
-        time_t local = (time_t)(last + BEIJING_OFFSET_SECONDS);
-        struct tm parts;
-        gmtime_r(&local, &parts);
-        unsigned date_year = (unsigned)(parts.tm_year + 1900);
-        other_season = season_year != 0U && date_year != season_year;
-        if (!other_season) {
-            snprintf(line, size, "%s %02u.%02d.%02d", label,
-                     date_year % 100U, parts.tm_mon + 1, parts.tm_mday);
-            return;
-        }
-    }
-    if (cached) {
-        snprintf(line, size, "%s CACHE DATE?",
-                 cache_labels[service]);
-    } else if (other_season) {
-        snprintf(line, size, "%s %u NO SYNC",
-                 cache_labels[service],
-                 season_year);
-    } else {
-        snprintf(line, size, "%s NEVER", label);
-    }
-}
-
 static void render_network_menu(void)
 {
     set_title("NETWORK");
@@ -107,9 +75,9 @@ static void render_network_menu(void)
                       service == PDKPASS_SYNC_STATUS_DRIVERS ? s_season.driver_count > 0 :
                       s_team_standings.count > 0;
         char line[32];
-        format_sync_line(service, s_season.year,
-                         pdkpass_sync_last_success(service), cached,
-                         line, sizeof(line));
+        pdkpass_ui_format_sync_line(service, s_season.year,
+                                    pdkpass_sync_last_success(service), cached,
+                                    line, sizeof(line));
         make_center_label(s_content, line, 0, 2 + (int)i * 14, INNER_W,
                           &lv_font_unscii_8, UI_PAPER);
     }

@@ -9,7 +9,6 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/event_groups.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nvs.h"
@@ -23,8 +22,6 @@
 #include <string.h>
 #include <time.h>
 
-#define RESULTS_TASK_STACK 7168
-#define RESULTS_TASK_PRIORITY 3
 #define RESULTS_ACTIVE_DELAY_MS (10U * 60U * 1000U)
 #define RESULTS_BACKFILL_DELAY_MS 5000U
 #define RESULTS_IDLE_DELAY_MS (24U * 60U * 60U * 1000U)
@@ -39,8 +36,6 @@
 #define RESULTS_SAVE_BUSY_RETRY_MS 1000U
 #define RESULTS_CACHE_MAGIC 0x50444B52U
 #define RESULTS_CACHE_VERSION 4U
-
-#define EVENT_WAKE BIT0
 
 typedef struct {
     uint8_t present;
@@ -129,7 +124,8 @@ static const char *NVS_KEY = "season";
 static race_cache_t s_cache[PDKPASS_MAX_RACES];
 static pdkpass_podium_driver_t s_profiles[PDKPASS_RESULT_PROFILE_LIMIT];
 static SemaphoreHandle_t s_lock;
-static EventGroupHandle_t s_events;
+static bool s_worker_started;
+static bool s_manual_connect_requested;
 static pdkpass_results_callback_t s_callback;
 static bool s_online;
 static size_t s_requested_race = SIZE_MAX;
@@ -594,115 +590,119 @@ static bool online_snapshot(void)
     return online;
 }
 
-static void results_task(void *arg)
+static uint32_t ticks_to_wait_ms(TickType_t delay)
 {
-    (void)arg;
-    bool manual_connect_requested = false;
-    TickType_t delay = pdMS_TO_TICKS(s_reload_pending ? RESULTS_LOAD_RETRY_MS
-                                                     : RESULTS_IDLE_DELAY_MS);
-    for (;;) {
-        xEventGroupWaitBits(s_events, EVENT_WAKE, pdTRUE, pdFALSE, cache_retry_wait_ticks(delay));
-        // Do not save or expose an obsolete cache generation while migration
-        // is waiting for its schedule lock (or a temporary allocation failure).
-        if (s_reload_pending) {
-            pdkpass_http_begin();
-            load_cache();
-            pdkpass_http_end();
-            if (s_reload_pending) { delay = pdMS_TO_TICKS(RESULTS_LOAD_RETRY_MS); continue; }
-        }
-        retry_cache_if_due();
-        // A UI request may arrive inside HTTP work, before that work writes
-        // its next deadline. The queued request must override that stale wait.
-        uint32_t wait_ms = (manual_race_pending() || request_pending()) ? 0 :
-                           pdkpass_sync_wait_ms(PDKPASS_SYNC_RESULTS);
-        if (!online_snapshot()) {
-            if (manual_race_pending()) {
-                uint32_t connect_wait = pdkpass_manual_connect_wait_ms(
-                    manual_deadline(), esp_timer_get_time());
-                bool failed = connect_wait && !manual_connect_requested &&
-                    pdkpass_network_request(PDKPASS_NETWORK_RETRY) != ESP_OK;
-                if (!connect_wait || failed) {
-                    size_t manual_race;
-                    if (take_manual_race(&manual_race)) finish_manual_race(manual_race,
-                        failed ? PDKPASS_MANUAL_OFFLINE : PDKPASS_MANUAL_TIMED_OUT);
-                    manual_connect_requested = false;
-                } else {
-                    manual_connect_requested = true;
-                    delay = pdMS_TO_TICKS(connect_wait);
-                    continue;
-                }
-            } else manual_connect_requested = false;
-            if (!wait_ms) pdkpass_network_request(PDKPASS_NETWORK_SYNC);
-            delay = wait_ms ? pdMS_TO_TICKS(wait_ms) : portMAX_DELAY;
-            continue;
-        }
-        manual_connect_requested = false;
-        if (wait_ms) { delay = pdMS_TO_TICKS(wait_ms); continue; }
+    TickType_t bounded = cache_retry_wait_ticks(delay);
+    if (bounded == portMAX_DELAY) return UINT32_MAX;
+    uint64_t ms = (uint64_t)bounded * portTICK_PERIOD_MS;
+    return ms >= UINT32_MAX ? UINT32_MAX - 1U : (uint32_t)ms;
+}
 
-        size_t manual_race;
-        if (take_manual_race(&manual_race)) {
-            if (pdkpass_http_begin_until(manual_deadline())) {
-                if (online_snapshot()) {
-                    if (s_cache_dirty && !pdkpass_http_expired()) save_cache_with_retry();
-                    process_manual_race(manual_race, (int64_t)time(NULL));
-                } else finish_manual_race(manual_race, PDKPASS_MANUAL_OFFLINE);
-                pdkpass_http_end();
-            } else finish_manual_race(manual_race, PDKPASS_MANUAL_TIMED_OUT);
-            delay = next_scheduled_wait((int64_t)time(NULL));
-            pdkpass_sync_plan(PDKPASS_SYNC_RESULTS, delay * portTICK_PERIOD_MS);
-            continue;
-        }
+// 在共享同步 Worker ("pdk_sync") 上执行一次分节成绩发现与领奖台抓取迭代，返回下次等待毫秒数。
+static uint32_t results_step(void)
+{
+    // Do not save or expose an obsolete cache generation while migration
+    // is waiting for its schedule lock (or a temporary allocation failure).
+    if (s_reload_pending) {
         pdkpass_http_begin();
-        if (!online_snapshot()) { pdkpass_http_end(); delay = 1; continue; }
-        int64_t now_utc = (int64_t)time(NULL);
-        if (s_cache_dirty) save_cache_with_retry();
-        size_t race_index = select_race(now_utc);
-        size_t race_count = pdkpass_season_race_count();
-        if (race_index >= race_count) {
-            delay = next_scheduled_wait(now_utc);
-            pdkpass_sync_plan(PDKPASS_SYNC_RESULTS, delay * portTICK_PERIOD_MS);
-            pdkpass_http_end();
-            continue;
+        load_cache();
+        pdkpass_http_end();
+        if (s_reload_pending) {
+            return ticks_to_wait_ms(pdMS_TO_TICKS(RESULTS_LOAD_RETRY_MS));
         }
+    }
+    retry_cache_if_due();
+    // A UI request may arrive inside HTTP work, before that work writes
+    // its next deadline. The queued request must override that stale wait.
+    uint32_t wait_ms = (manual_race_pending() || request_pending()) ? 0 :
+                       pdkpass_sync_wait_ms(PDKPASS_SYNC_RESULTS);
+    if (!online_snapshot()) {
+        if (manual_race_pending()) {
+            uint32_t connect_wait = pdkpass_manual_connect_wait_ms(
+                manual_deadline(), esp_timer_get_time());
+            bool failed = connect_wait && !s_manual_connect_requested &&
+                pdkpass_network_request(PDKPASS_NETWORK_RETRY) != ESP_OK;
+            if (!connect_wait || failed) {
+                size_t manual_race;
+                if (take_manual_race(&manual_race)) finish_manual_race(manual_race,
+                    failed ? PDKPASS_MANUAL_OFFLINE : PDKPASS_MANUAL_TIMED_OUT);
+                s_manual_connect_requested = false;
+            } else {
+                s_manual_connect_requested = true;
+                return ticks_to_wait_ms(pdMS_TO_TICKS(connect_wait));
+            }
+        } else s_manual_connect_requested = false;
+        if (!wait_ms) pdkpass_network_request(PDKPASS_NETWORK_SYNC);
+        return ticks_to_wait_ms(wait_ms ? pdMS_TO_TICKS(wait_ms) : portMAX_DELAY);
+    }
+    s_manual_connect_requested = false;
+    if (wait_ms) return ticks_to_wait_ms(pdMS_TO_TICKS(wait_ms));
 
-        process_race(race_index, now_utc);
-        delay = next_scheduled_wait((int64_t)time(NULL));
-        if (delay < pdMS_TO_TICKS(RESULTS_BACKFILL_DELAY_MS)) {
-            delay = pdMS_TO_TICKS(RESULTS_BACKFILL_DELAY_MS);
-        }
+    size_t manual_race;
+    if (take_manual_race(&manual_race)) {
+        if (pdkpass_http_begin_until(manual_deadline())) {
+            if (online_snapshot()) {
+                if (s_cache_dirty && !pdkpass_http_expired()) save_cache_with_retry();
+                process_manual_race(manual_race, (int64_t)time(NULL));
+            } else finish_manual_race(manual_race, PDKPASS_MANUAL_OFFLINE);
+            pdkpass_http_end();
+        } else finish_manual_race(manual_race, PDKPASS_MANUAL_TIMED_OUT);
+        TickType_t delay = next_scheduled_wait((int64_t)time(NULL));
+        pdkpass_sync_plan(PDKPASS_SYNC_RESULTS, delay * portTICK_PERIOD_MS);
+        return ticks_to_wait_ms(delay);
+    }
+    pdkpass_http_begin();
+    if (!online_snapshot()) {
+        pdkpass_http_end();
+        return ticks_to_wait_ms(1);
+    }
+    int64_t now_utc = (int64_t)time(NULL);
+    if (s_cache_dirty) save_cache_with_retry();
+    size_t race_index = select_race(now_utc);
+    size_t race_count = pdkpass_season_race_count();
+    if (race_index >= race_count) {
+        TickType_t delay = next_scheduled_wait(now_utc);
         pdkpass_sync_plan(PDKPASS_SYNC_RESULTS, delay * portTICK_PERIOD_MS);
         pdkpass_http_end();
+        return ticks_to_wait_ms(delay);
     }
+
+    process_race(race_index, now_utc);
+    TickType_t delay = next_scheduled_wait((int64_t)time(NULL));
+    if (delay < pdMS_TO_TICKS(RESULTS_BACKFILL_DELAY_MS)) {
+        delay = pdMS_TO_TICKS(RESULTS_BACKFILL_DELAY_MS);
+    }
+    pdkpass_sync_plan(PDKPASS_SYNC_RESULTS, delay * portTICK_PERIOD_MS);
+    pdkpass_http_end();
+    return ticks_to_wait_ms(delay);
 }
 
 esp_err_t pdkpass_results_start(pdkpass_results_callback_t callback)
 {
-    if (s_events) return ESP_ERR_INVALID_STATE;
+    if (s_worker_started) return ESP_ERR_INVALID_STATE;
     if (pdkpass_http_init() != ESP_OK) return ESP_ERR_NO_MEM;
     if (!s_lock) s_lock = xSemaphoreCreateMutex();
-    s_events = xEventGroupCreate();
-    if (!s_lock || !s_events) {
-        if (s_events) vEventGroupDelete(s_events);
-        s_events = NULL;
+    if (!s_lock) {
         pdkpass_http_report_data_failure("results-startup", ESP_ERR_NO_MEM, 0);
         return ESP_ERR_NO_MEM;
     }
     s_callback = callback;
+    s_manual_connect_requested = false;
     load_cache();
-    if (xTaskCreate(results_task, "pdk_results", RESULTS_TASK_STACK, NULL,
-                    RESULTS_TASK_PRIORITY, NULL) != pdPASS) {
+    uint32_t initial_ms = s_reload_pending ? RESULTS_LOAD_RETRY_MS : RESULTS_IDLE_DELAY_MS;
+    if (!pdkpass_sync_worker_register(PDKPASS_SYNC_RESULTS, results_step, initial_ms)) {
         // Preserve readable caches, but never accept work without a worker.
-        vEventGroupDelete(s_events);
-        s_events = NULL;
-        pdkpass_http_report_data_failure("results-task", ESP_ERR_NO_MEM, RESULTS_TASK_STACK);
+        pdkpass_http_report_data_failure("results-task", ESP_ERR_NO_MEM,
+                                         PDKPASS_SYNC_WORKER_STACK_BYTES);
         return ESP_ERR_NO_MEM;
     }
+    s_worker_started = true;
     return ESP_OK;
 }
 
 void pdkpass_results_set_online(bool online)
 {
-    if (!s_lock || !s_events) return;
+    if (!s_lock || !s_worker_started) return;
     bool changed = false;
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) == pdTRUE) {
         changed = s_online != online;
@@ -711,12 +711,12 @@ void pdkpass_results_set_online(bool online)
     }
     // Setup countdown/status publications repeat the same offline state. Waking
     // results for each one feeds SYNC back to the network worker indefinitely.
-    if (changed) xEventGroupSetBits(s_events, EVENT_WAKE);
+    if (changed) pdkpass_sync_worker_wake(PDKPASS_SYNC_RESULTS);
 }
 
 void pdkpass_results_season_changed(void)
 {
-    if (!s_lock || !s_events) return;
+    if (!s_lock || !s_worker_started) return;
     // Called by the season worker within the shared HTTP transaction. It
     // cannot interleave with process_race or a results NVS write.
     bool same = s_cache_year == pdkpass_season_year() &&
@@ -730,12 +730,12 @@ void pdkpass_results_season_changed(void)
         load_cache();
         pdkpass_sync_plan(PDKPASS_SYNC_RESULTS, 0);
     }
-    xEventGroupSetBits(s_events, EVENT_WAKE);
+    pdkpass_sync_worker_wake(PDKPASS_SYNC_RESULTS);
 }
 
 void pdkpass_results_request_race(size_t race_index)
 {
-    if (!s_lock || !s_events ||
+    if (!s_lock || !s_worker_started ||
         race_index >= pdkpass_season_race_count()) return;
     if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) == pdTRUE) {
         s_requested_race = race_index;
@@ -744,12 +744,12 @@ void pdkpass_results_request_race(size_t race_index)
         xSemaphoreGive(s_lock);
         if (needs_sync) pdkpass_sync_plan(PDKPASS_SYNC_RESULTS, 0);
     }
-    xEventGroupSetBits(s_events, EVENT_WAKE);
+    pdkpass_sync_worker_wake(PDKPASS_SYNC_RESULTS);
 }
 
 pdkpass_manual_state_t pdkpass_results_force_session(size_t race_index, pdkpass_session_kind_t session)
 {
-    if (!s_lock || !s_events || session >= PDKPASS_SESSION_COUNT ||
+    if (!s_lock || !s_worker_started || session >= PDKPASS_SESSION_COUNT ||
         race_index >= pdkpass_season_race_count() ||
         !race_is_eligible(race_index, (int64_t)time(NULL)))
         return PDKPASS_MANUAL_NOT_READY;
@@ -776,7 +776,7 @@ pdkpass_manual_state_t pdkpass_results_force_session(size_t race_index, pdkpass_
     }
     xSemaphoreGive(s_lock);
     if (result == PDKPASS_MANUAL_RUNNING) {
-        xEventGroupSetBits(s_events, EVENT_WAKE);
+        pdkpass_sync_worker_wake(PDKPASS_SYNC_RESULTS);
     }
     return result;
 }

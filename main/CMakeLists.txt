@@ -24,6 +24,7 @@ idf_component_register(
          "pdkpass_theme.c"
          "pdkpass_tracks.c"
          "pdkpass_ui.c"
+         "pdkpass_ui_core.c"
          "pdkpass_ui_updates.c"
          "pdkpass_wifi_form.c"
          "pdkpass_wifi_nearby.c"

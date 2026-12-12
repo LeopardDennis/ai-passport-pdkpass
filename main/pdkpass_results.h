@@ -8,7 +8,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define PDKPASS_PODIUM_SIZE 3
 #define PDKPASS_RESULT_PROFILE_LIMIT 48
 
 // One-based references; zero denotes a legacy podium awaiting details.
@@ -31,15 +30,6 @@ typedef struct {
     pdkpass_result_status_t status;
     int64_t start_utc, end_utc;
 } pdkpass_result_metadata_t;
-
-typedef struct {
-    unsigned position;
-    char code[4];
-    char name[32];
-    char team[24];
-    uint32_t accent;
-    bool has_accent;
-} pdkpass_podium_driver_t;
 
 typedef struct {
     pdkpass_result_status_t status;
